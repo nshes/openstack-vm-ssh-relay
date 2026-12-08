@@ -64,7 +64,8 @@ case "$mode" in
   terminal|upload|inspect|download-file|download-archive) ;;
   *) fail 'invalid mode' ;;
 esac
-[[ "$max_bytes" =~ ^[0-9]+$ ]] || fail 'invalid max bytes'
+# Bound the representation before Bash arithmetic and GNU head parse it differently.
+[[ "$max_bytes" =~ ^(0|[1-9][0-9]{0,9})$ ]] || fail 'invalid max bytes'
 if [[ "$mode" == "upload" ]]; then
   (( max_bytes <= MAX_UPLOAD_BYTES )) || fail 'upload exceeds broker limit' 1
 else
@@ -129,6 +130,7 @@ ssh_options=(
   -o ForwardAgent=no
   -o GlobalKnownHostsFile=/dev/null
   -o IdentitiesOnly=yes
+  -o IdentityAgent=none
   -o KbdInteractiveAuthentication=no
   -o PasswordAuthentication=no
   -o PermitLocalCommand=no

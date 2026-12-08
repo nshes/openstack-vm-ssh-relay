@@ -59,6 +59,14 @@ expect_rejected \
 expect_rejected \
   "v1 default upload 104857601 $(encode_path '/home/operator/uploads/file')" \
   'upload exceeds broker limit'
+expect_rejected \
+  "v1 default download-file 2147483649 $(encode_path "$work/remote/file")" \
+  'download exceeds broker limit'
+for value in 00 01 08 010 +1 -1 1e3 9223372036854775808 18446744073709551615 999999999999999999999999; do
+  for mode in upload download-file download-archive; do
+    expect_rejected "v1 default $mode $value $(encode_path "$work/remote/uploads/file")" 'invalid max bytes'
+  done
+done
 
 ln -s "$work/outside" "$work/remote/uploads/link"
 expect_rejected \
@@ -71,6 +79,17 @@ printf 'abc' | BROWSER_SSH_BROKER_CONFIG_ROOT="$work/config" \
   "$ROOT/deploy/browser-ssh-broker"
 [[ "$(<"$work/remote/uploads/allowed.txt")" == 'abc' ]] \
   || { printf 'allowed broker upload did not preserve bytes\n' >&2; exit 1; }
+
+# Decimal boundary values and zero remain usable without allocating large fixtures.
+for value in 0 8 104857600; do
+  printf 'abcdefghijk' | BROWSER_SSH_BROKER_CONFIG_ROOT="$work/config" \
+    BROWSER_SSH_BROKER_SSH_BIN="$work/fake-ssh" \
+    SSH_ORIGINAL_COMMAND="v1 default upload $value $(encode_path "$work/remote/uploads/bounded.txt")" \
+    "$ROOT/deploy/browser-ssh-broker"
+  expected=11
+  (( value >= 11 )) || expected="$value"
+  [[ "$(stat -c %s "$work/remote/uploads/bounded.txt")" == "$expected" ]]
+done
 
 inspection="$(BROWSER_SSH_BROKER_CONFIG_ROOT="$work/config" \
   BROWSER_SSH_BROKER_SSH_BIN="$work/fake-ssh" \

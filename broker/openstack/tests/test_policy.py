@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -121,6 +122,117 @@ class PolicyTest(unittest.TestCase):
         with patch.object(Path, 'lstat', trusted_stat):
             with self.assertRaisesRegex(ValueError, 'untrusted'):
                 policy.read_pin(self.config, INSTANCE)
+
+    def test_hybrid_pin_requires_current_wire_encoding_and_native_keygen(self):
+        pins = self.root / 'pins'
+        pins.mkdir()
+        binary = self.root / 'hybrid'
+        binary.mkdir()
+        (binary / 'ssh-keygen').touch()
+        kind = 'ssh-mldsa44-ed25519'
+        blob = len(kind).to_bytes(4, 'big') + kind.encode() + (1344).to_bytes(4, 'big') + bytes(1344)
+        public = kind + ' ' + base64.b64encode(blob).decode()
+        pin = pins / (INSTANCE+'.pub')
+        pin.write_text(public+'\n')
+        with patch.object(Path, 'lstat', trusted_stat), patch.object(policy.subprocess, 'run') as verify:
+            self.assertEqual(public, policy.read_pin(self.config, INSTANCE))
+            self.assertEqual(str(binary / 'ssh-keygen'), verify.call_args.args[0][0])
+            self.assertEqual(5, verify.call_args.kwargs['timeout'])
+            for malformed in (blob[:-1], blob[:4]+b'X'+blob[5:], b''):
+                pin.write_text(kind+' '+base64.b64encode(malformed).decode()+'\n')
+                with self.assertRaises(ValueError):
+                    policy.read_pin(self.config, INSTANCE)
+            self.assertEqual(1, verify.call_count)
+
+    def test_hybrid_marker_is_uuid_scoped_and_rejects_symlink_or_writable_policy(self):
+        marker = self.root / 'ca' / 'mldsa44-ed25519' / 'required' / (INSTANCE+'.enabled')
+        marker.parent.mkdir(parents=True)
+        with patch.object(Path, 'lstat', trusted_stat):
+            self.assertFalse(policy.hybrid_required(self.config, INSTANCE))
+            marker.touch()
+            self.assertTrue(policy.hybrid_required(self.config, INSTANCE))
+            marker.unlink()
+            marker.symlink_to(self.root / 'openrc')
+            with self.assertRaises(ValueError):
+                policy.hybrid_required(self.config, INSTANCE)
+        marker.unlink()
+        marker.touch(mode=0o666)
+        marker.chmod(0o666)
+        def writable_leaf(path):
+            info = list(trusted_stat(path))
+            if path == marker:
+                info[0] = LSTAT(path).st_mode
+            return os.stat_result(info)
+        with patch.object(Path, 'lstat', writable_leaf), self.assertRaises(ValueError):
+            policy.hybrid_required(self.config, INSTANCE)
+
+    def test_hybrid_client_and_keygen_must_be_physical_trusted_executables(self):
+        binary = self.root / 'hybrid'
+        binary.mkdir()
+        for name in ('ssh', 'ssh-keygen'):
+            (binary / name).touch(mode=0o700)
+        with patch.object(policy, 'load_config', return_value=self.config), \
+                patch.object(policy.sys, 'argv', ['policy', 'hybrid-tools']), \
+                patch.object(Path, 'lstat', trusted_stat):
+            policy.main()
+            (binary / 'ssh').chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'not executable'):
+                policy.main()
+            (binary / 'ssh').unlink()
+            (binary / 'ssh').symlink_to(binary / 'ssh-keygen')
+            with self.assertRaisesRegex(ValueError, 'untrusted'):
+                policy.main()
+
+    def test_legacy_key_snapshot_rejects_symlink_special_file_permissions_and_oversize(self):
+        keys = self.root / 'legacy'
+        keys.mkdir(mode=0o700)
+        source = keys / 'portal-key-alice'
+        source.write_bytes(b'fixture-private-key')
+        source.chmod(0o600)
+        destination = self.root / 'session' / 'key'
+        destination.parent.mkdir(mode=0o700)
+        fstat = os.fstat
+        def fixture_stat(fd):
+            values = list(fstat(fd))
+            # Model /tmp as a trusted ancestor; leaf and test directory modes stay real.
+            if values[1] == Path('/tmp').stat().st_ino:
+                values[0] &= ~0o022
+            return os.stat_result(values)
+        with patch.object(policy, 'LEGACY_KEY_DIRECTORY', keys), \
+                patch.object(policy.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=os.geteuid())), \
+                patch.object(policy.os, 'fstat', fixture_stat), patch.object(Path, 'lstat', trusted_stat):
+            policy.stage_legacy_key('alice', destination)
+            self.assertEqual(b'fixture-private-key', destination.read_bytes())
+            self.assertEqual(0o600, destination.stat().st_mode & 0o777)
+            source.write_bytes(b'changed source')
+            self.assertEqual(b'fixture-private-key', destination.read_bytes())
+            with self.assertRaises(FileExistsError):
+                policy.stage_legacy_key('alice', destination)
+            destination.unlink()
+            for mode in (0o644, 0o660):
+                source.chmod(mode)
+                with self.assertRaises(ValueError):
+                    policy.stage_legacy_key('alice', destination)
+                self.assertFalse(destination.exists())
+            source.chmod(0o600)
+            source.write_bytes(bytes(65537))
+            with self.assertRaisesRegex(ValueError, 'too large'):
+                policy.stage_legacy_key('alice', destination)
+            source.unlink()
+            source.symlink_to(self.root / 'openrc')
+            with self.assertRaises(OSError):
+                policy.stage_legacy_key('alice', destination)
+            source.unlink()
+            os.mkfifo(source)
+            with self.assertRaises(ValueError):
+                policy.stage_legacy_key('alice', destination)
+            source.unlink()
+            source.touch(mode=0o600)
+            keys.chmod(0o777)
+            with self.assertRaises(ValueError):
+                policy.stage_legacy_key('alice', destination)
+            with self.assertRaises(ValueError):
+                policy.stage_legacy_key('--help', destination)
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-include README.md CONTRACT.md NOTICE LICENSE
+include README.md CONTRACT.md CHANGELOG.md NOTICE LICENSE
 recursive-include guest *.py
 recursive-include examples *.py
 recursive-include tests *.py

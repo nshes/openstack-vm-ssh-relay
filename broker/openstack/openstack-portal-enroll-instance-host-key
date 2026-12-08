@@ -15,7 +15,7 @@ import uuid
 import sys
 
 sys.path.insert(0, "/usr/local/libexec/openstack-portal-ssh")
-from broker_policy import load_config, secure_root_path
+from broker_policy import decode_public_key, load_config, secure_root_path
 
 PIN_DIR = Path('/etc/openstack-portal/instance-host-keys')
 OPENSTACK_BIN = '/usr/bin/openstack'
@@ -38,24 +38,31 @@ def server(instance):
     return json.loads(run(*args))
 
 
-def console_key(console):
+def console_key(console, kind='ssh-ed25519', expected_fingerprint=None):
     # Only cloud-init host-key sections; authorized-user key output is not a host pin.
     keys = re.findall(r'-----BEGIN SSH HOST KEY KEYS-----(.*?)-----END SSH HOST KEY KEYS-----', console, re.S)
     fps = re.findall(r'-----BEGIN SSH HOST KEY FINGERPRINTS-----(.*?)-----END SSH HOST KEY FINGERPRINTS-----', console, re.S)
     if not keys or not fps:
         raise ValueError('trusted console host-key sections unavailable')
-    for kind, encoded in re.findall(r'(?m)^\s*(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) ([A-Za-z0-9+/=]+)(?:\s|$)', keys[-1]):
-        blob = base64.b64decode(encoded, validate=True)
-        size = int.from_bytes(blob[:4], 'big')
-        if blob[4:4+size] != kind.encode() or len(blob) <= size+4:
+    if kind not in ('ssh-ed25519', 'ssh-mldsa44-ed25519'):
+        raise ValueError('unsupported enrollment host key type')
+    if (expected_fingerprint is not None
+            and not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', expected_fingerprint)):
+        raise ValueError('canonical SHA256 host fingerprint required')
+    if kind == 'ssh-mldsa44-ed25519' and expected_fingerprint is None:
+        raise ValueError('independently verified current hybrid fingerprint required')
+    candidates = set()
+    for found, encoded in re.findall(r'(?m)^\s*(ssh-ed25519|ssh-mldsa44-ed25519) ([A-Za-z0-9+/=]+)(?:\s|$)', keys[-1]):
+        if found != kind:
             continue
-        if kind == 'ssh-ed25519' and (len(blob) != 51 or blob[15:19] != b'\x00\x00\x00 '):
-            continue
+        blob = decode_public_key(kind, encoded)
         fp = 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
-        if fp in re.findall(r'SHA256:[A-Za-z0-9+/]+', fps[-1]):
-            if kind == 'ssh-ed25519':
-                return kind + ' ' + encoded + '\n', fp
-    raise ValueError('verified ed25519 console host key unavailable')
+        if (fp in re.findall(r'SHA256:[A-Za-z0-9+/]+', fps[-1])
+                and (expected_fingerprint is None or fp == expected_fingerprint)):
+            candidates.add((kind + ' ' + encoded + '\n', fp))
+    if len(candidates) != 1:
+        raise ValueError('verified console host key unavailable or ambiguous')
+    return candidates.pop()
 
 
 def trusted_directory():
@@ -64,7 +71,7 @@ def trusted_directory():
     secure_root_path(PIN_DIR, directory=True)
 
 
-def enroll(instance, project, apply, before=None):
+def enroll(instance, project, apply, before=None, *, kind='ssh-ed25519', expected_fingerprint=None):
     if str(uuid.UUID(instance)) != instance or not re.fullmatch(r'[0-9a-f]{32}', project):
         raise ValueError('canonical instance UUID and project ID required')
     if not ENROLLMENT_HOSTS:
@@ -74,7 +81,7 @@ def enroll(instance, project, apply, before=None):
             or before.get('OS-EXT-SRV-ATTR:host') not in ENROLLMENT_HOSTS
             or before['OS-EXT-STS:task_state'] is not None or not before['addresses']):
         raise ValueError('instance ownership, placement or active state not eligible')
-    key, fingerprint = console_key(run('openstack', 'console', 'log', 'show', instance))
+    key, fingerprint = console_key(run('openstack', 'console', 'log', 'show', instance), kind, expected_fingerprint)
     if server(instance) != before:
         raise ValueError('instance changed during verification; retry after lifecycle completes')
     if apply:
@@ -143,7 +150,7 @@ def reconcile():
                 record.update(result='enrolled', pin_sha256=hashlib.sha256(pin.read_bytes()).hexdigest())
             except ValueError as error:
                 if str(error) not in ('trusted console host-key sections unavailable',
-                                      'verified ed25519 console host key unavailable',
+                                      'verified console host key unavailable or ambiguous',
                                       'instance ownership, placement or active state not eligible'):
                     raise
                 record['result'] = 'unavailable'
@@ -173,13 +180,18 @@ def main():
     parser.add_argument('--project')
     parser.add_argument('--reconcile', action='store_true', help='operator-only: enroll eligible ACTIVE instances (writes pins/cache)')
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--host-key-type', choices=('ed25519', 'mldsa44-ed25519'), default='ed25519')
+    parser.add_argument('--expected-fingerprint', help='SHA256 fingerprint verified independently for the current guest boot; required for hybrid')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('root operator required; do not grant portal accounts sudo access')
-    if args.reconcile and (args.instance or args.project or args.apply):
+    if args.reconcile and (args.instance or args.project or args.apply
+                           or args.host_key_type != 'ed25519' or args.expected_fingerprint):
         parser.error('--reconcile cannot be combined with instance options')
     if not args.reconcile and not (args.instance and args.project):
         parser.error('--instance and --project are required')
+    if args.host_key_type == 'mldsa44-ed25519' and not args.expected_fingerprint:
+        parser.error('--expected-fingerprint is required for hybrid enrollment')
     try:
         config = load_config()
         PIN_DIR = Path(config['hostKeyDirectory'])
@@ -189,7 +201,9 @@ def main():
             raise ValueError('configure enrollmentHosts before enrolling keys')
         if args.reconcile:
             raise SystemExit(reconcile())
-        print(json.dumps(enroll(args.instance, args.project, args.apply)))
+        print(json.dumps(enroll(args.instance, args.project, args.apply,
+                                kind='ssh-' + args.host_key_type,
+                                expected_fingerprint=args.expected_fingerprint)))
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # subprocess errors can contain guest output or provider details.
         print(json.dumps({'instance': args.instance, 'applied': False,

@@ -25,6 +25,7 @@ SSH_BIN=/usr/bin/ssh
 KEYGEN=/usr/bin/ssh-keygen
 SESSION_DIR=""
 SSH_PID=""
+HYBRID_PIN=""
 ROUTER_PROXY_COMMAND=""
 POLICY=/usr/local/libexec/openstack-portal-ssh/broker_policy.py
 
@@ -209,11 +210,9 @@ run_remote() {
     "$SSH_BIN" -F /dev/null -o "ProxyCommand=$ROUTER_PROXY_COMMAND" -T \
       -o BatchMode=yes \
       -o IdentitiesOnly=yes \
-      -o StrictHostKeyChecking=accept-new \
-      -o UserKnownHostsFile="$KNOWN_HOSTS" \
       -o ServerAliveInterval=30 \
       -o ConnectTimeout="$CONNECT_TIMEOUT" \
-      "${SSH_IDENTITIES[@]}" \
+      "${SSH_OPTIONS[@]}" "${SSH_IDENTITIES[@]}" \
       "${SSH_USER}@${TARGET}" \
       "$@"
   else
@@ -221,11 +220,9 @@ run_remote() {
       "$SSH_BIN" -F /dev/null -T \
         -o BatchMode=yes \
         -o IdentitiesOnly=yes \
-        -o StrictHostKeyChecking=accept-new \
-        -o UserKnownHostsFile="$KNOWN_HOSTS" \
         -o ServerAliveInterval=30 \
         -o ConnectTimeout="$CONNECT_TIMEOUT" \
-        "${SSH_IDENTITIES[@]}" \
+        "${SSH_OPTIONS[@]}" "${SSH_IDENTITIES[@]}" \
         "${SSH_USER}@${TARGET}" \
         "$@"
   fi
@@ -252,13 +249,14 @@ prepare_certificate() {
   if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
     key_type=mldsa44-ed25519
     ca_key="${CA_ROOT}/${key_type}/portal-ssh-ca-${PROJECT}"
+  fi
+  [[ -r "$ca_key" ]] || return 1
+  python3 -I "$POLICY" private-key "$ca_key" || die "untrusted project CA"
+  if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
     public="$("$KEYGEN" -y -P '' -f "$ca_key")" || die "cannot read hybrid project CA"
     [[ "$public" == "ssh-mldsa44-ed25519 "* ]] || die "incorrect hybrid project CA type"
   fi
-  [[ -r "$ca_key" ]] || return 1
 
-  install -d -o root -g root -m 0700 "$SESSION_ROOT" || die "cannot prepare SSH session directory"
-  SESSION_DIR="$(mktemp -d "${SESSION_ROOT}/session.XXXXXX")" || die "cannot create SSH session"
   local session_key="${SESSION_DIR}/identity"
   local key_id="portal:${PROJECT}:${INSTANCE}:${MODE}:$(basename "$SESSION_DIR")"
   "$KEYGEN" -q -t "$key_type" -N "" -f "$session_key" || die "cannot generate SSH session key"
@@ -274,6 +272,12 @@ prepare_certificate() {
     SSH_IDENTITIES+=(-o "CertificateFile=${session_key}-cert.pub"
       -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519
       -o PreferredAuthentications=publickey -o IdentityAgent=none)
+    printf '%s %s\n' "$INSTANCE" "$HYBRID_PIN" >"$SESSION_DIR/known_hosts"
+    SSH_OPTIONS+=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$SESSION_DIR/known_hosts"
+      -o GlobalKnownHostsFile=/dev/null -o "HostKeyAlias=$INSTANCE"
+      -o HostKeyAlgorithms=ssh-mldsa44-ed25519 -o CASignatureAlgorithms=ssh-mldsa44-ed25519
+      -o KexAlgorithms=mlkem768x25519-sha256
+      -o UpdateHostKeys=no -o VerifyHostKeyDNS=no)
   fi
   return 0
 }
@@ -391,19 +395,25 @@ if [[ "$MODE" != raw && "$MODE" != host-key ]]; then
   INSTANCE="$(python3 -I -c 'import json,sys,uuid; print(uuid.UUID(json.loads(sys.argv[1])["id"]))' "$server_json")" \
     || die "invalid instance identity from OpenStack inventory"
 fi
-if [[ "$MODE" != raw && "$MODE" != host-key && -f "$CA_ROOT/mldsa44-ed25519/required/$INSTANCE.enabled" ]]; then
-  HYBRID_CERTIFICATE=1
-  CERTIFICATE_ONLY=1
+if [[ "$MODE" != raw && "$MODE" != host-key ]]; then
+  required_hybrid="$(python3 -I "$POLICY" hybrid-required "$INSTANCE")" || die "untrusted hybrid policy marker"
+  [[ "$required_hybrid" == 0 || "$required_hybrid" == 1 ]] || die "invalid hybrid policy marker"
+  if [[ "$required_hybrid" == 1 ]]; then
+    HYBRID_CERTIFICATE=1
+    CERTIFICATE_ONLY=1
+  fi
 fi
 if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
   [[ -x "$HYBRID_BIN/ssh" && -x "$HYBRID_BIN/ssh-keygen" ]] || die "hybrid OpenSSH binaries are not installed"
+  python3 -I "$POLICY" hybrid-tools || die "untrusted hybrid OpenSSH binaries"
   SSH_BIN="$HYBRID_BIN/ssh"
   KEYGEN="$HYBRID_BIN/ssh-keygen"
+  HYBRID_PIN="$(python3 -I "$POLICY" read-pin "$INSTANCE")" || die "verified hybrid host key is unavailable"
+  [[ "$HYBRID_PIN" == "ssh-mldsa44-ed25519 "* ]] || die "verified hybrid host key is required"
 fi
 if [[ "$MODE" != "raw" && "$MODE" != "host-key" && "$CERTIFICATE_ONLY" != "1" ]]; then
   [[ "$SSH_KEY" == "/home/portal-web/ssh/portal-key-${PROJECT}" ]] \
     || die "SSH key does not match project policy"
-  [[ -r "$SSH_KEY" ]] || die "SSH key is not readable: ${SSH_KEY}"
 fi
 
 # Check router ownership in browser modes too; matching names are insufficient.
@@ -450,15 +460,22 @@ finally: connection.close()
 ' "$TARGET" "$CONNECT_TIMEOUT"
 fi
 
-mkdir -p "$(dirname "$KNOWN_HOSTS")"
-touch "$KNOWN_HOSTS"
-chmod 0600 "$KNOWN_HOSTS"
+declare -a SSH_OPTIONS=(-o IdentityAgent=none -o ClearAllForwardings=yes -o ForwardAgent=no
+  -o PermitLocalCommand=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+if [[ "$HYBRID_CERTIFICATE" != 1 ]]; then
+  SSH_OPTIONS+=(-o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$KNOWN_HOSTS")
+  mkdir -p "$(dirname "$KNOWN_HOSTS")"
+  touch "$KNOWN_HOSTS"
+  chmod 0600 "$KNOWN_HOSTS"
+fi
 
 trap cleanup_session EXIT
 trap 'forward_signal TERM' TERM
 trap 'forward_signal INT' INT
 trap 'forward_signal HUP' HUP
 
+install -d -o root -g root -m 0700 "$SESSION_ROOT" || die "cannot prepare SSH session directory"
+SESSION_DIR="$(mktemp -d "${SESSION_ROOT}/session.XXXXXX")" || die "cannot create SSH session"
 declare -a SSH_IDENTITIES=()
 if ! prepare_certificate; then
   if [[ "$CERTIFICATE_ONLY" == "1" ]]; then
@@ -466,7 +483,8 @@ if ! prepare_certificate; then
   fi
 fi
 if [[ "$CERTIFICATE_ONLY" != "1" ]]; then
-  SSH_IDENTITIES+=(-i "$SSH_KEY")
+  python3 -I "$POLICY" stage-legacy-key "$PROJECT" "$SESSION_DIR/legacy-key" || die "untrusted legacy SSH key"
+  SSH_IDENTITIES+=(-i "$SESSION_DIR/legacy-key")
 fi
 
 if [[ "$MODE" == "upload" ]]; then
@@ -498,22 +516,18 @@ if [[ -n "$ROUTER_PROXY_COMMAND" ]]; then
   "$SSH_BIN" -F /dev/null -o "ProxyCommand=$ROUTER_PROXY_COMMAND" -tt \
     -o BatchMode=yes \
     -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=accept-new \
-    -o UserKnownHostsFile="$KNOWN_HOSTS" \
     -o ServerAliveInterval=30 \
     -o ConnectTimeout="$CONNECT_TIMEOUT" \
-    "${SSH_IDENTITIES[@]}" \
+    "${SSH_OPTIONS[@]}" "${SSH_IDENTITIES[@]}" \
     "${SSH_USER}@${TARGET}" <&0 &
 else
   ip netns exec "$qrouter_ns" \
     "$SSH_BIN" -F /dev/null -tt \
       -o BatchMode=yes \
       -o IdentitiesOnly=yes \
-      -o StrictHostKeyChecking=accept-new \
-      -o UserKnownHostsFile="$KNOWN_HOSTS" \
       -o ServerAliveInterval=30 \
       -o ConnectTimeout="$CONNECT_TIMEOUT" \
-      "${SSH_IDENTITIES[@]}" \
+      "${SSH_OPTIONS[@]}" "${SSH_IDENTITIES[@]}" \
       "${SSH_USER}@${TARGET}" <&0 &
 fi
 SSH_PID="$!"

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import stat
@@ -14,6 +15,7 @@ import sys
 import uuid
 
 CONFIG = Path('/etc/openstack-portal/broker.json')
+LEGACY_KEY_DIRECTORY = Path('/home/portal-web/ssh')
 DEFAULTS = {
     'openrc': '/etc/openstack-portal/openrc',
     'openstack': '/usr/bin/openstack',
@@ -138,15 +140,70 @@ def read_pin(config, instance):
     if len(fields) < 2 or fields[0] not in ('ssh-mldsa44-ed25519', 'ssh-ed25519', 'ssh-rsa',
                                          'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521'):
         raise ValueError('unsupported host key')
-    blob = base64.b64decode(fields[1], validate=True)
-    length = struct.unpack('>I', blob[:4])[0]
-    if blob[4:4+length].decode('ascii') != fields[0]:
-        raise ValueError('invalid host key encoding')
+    decode_public_key(fields[0], fields[1])
     keygen = Path(config['hybridBinDirectory']) / 'ssh-keygen' if fields[0] == 'ssh-mldsa44-ed25519' else Path('/usr/bin/ssh-keygen')
     secure_root_path(keygen)
     subprocess.run([str(keygen), '-l', '-f', str(path)], check=True, timeout=5,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return fields[0] + ' ' + fields[1]
+
+
+def decode_public_key(kind, encoded):
+    blob = base64.b64decode(encoded, validate=True)
+    if base64.b64encode(blob).decode('ascii') != encoded:
+        raise ValueError('noncanonical host key encoding')
+    if len(blob) < 4:
+        raise ValueError('invalid host key encoding')
+    length = struct.unpack('>I', blob[:4])[0]
+    if blob[4:4+length] != kind.encode('ascii'):
+        raise ValueError('invalid host key encoding')
+    payload = blob[4+length:]
+    sizes = {'ssh-ed25519': 32, 'ssh-mldsa44-ed25519': 1344}
+    if kind in sizes and (len(payload) != sizes[kind]+4
+                          or payload[:4] != struct.pack('>I', sizes[kind])):
+        raise ValueError('invalid host key encoding')
+    return blob
+
+
+def hybrid_required(config, instance):
+    if str(uuid.UUID(instance)) != instance:
+        raise ValueError('canonical instance UUID required')
+    path = Path(config['caRoot']) / 'mldsa44-ed25519/required' / (instance + '.enabled')
+    secure_root_path(path, missing=True)
+    return path.exists()
+
+
+def stage_legacy_key(project, destination):
+    if not re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,119}', project):
+        raise ValueError('invalid project')
+    path = LEGACY_KEY_DIRECTORY / ('portal-key-' + project)
+    owner = pwd.getpwnam('portal-web').pw_uid
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Pin each directory FD: account-owned parents cannot race a symlink into root SSH.
+        for index, part in enumerate(path.parts[1:], 1):
+            directory = index < len(path.parts)-1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if (info.st_uid not in (0, owner) or info.st_mode & 0o022
+                    or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+                raise ValueError('untrusted legacy credential path')
+        if info.st_mode & 0o037:
+            raise ValueError('legacy credential must be private')
+        with os.fdopen(os.dup(fd), 'rb') as source:
+            content = source.read(65537)
+        if len(content) > 65536:
+            raise ValueError('legacy credential too large')
+    finally:
+        os.close(fd)
+    destination = Path(destination)
+    secure_root_path(destination.parent, directory=True, private=True)
+    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as output:
+        output.write(content)
 
 
 def main():
@@ -160,6 +217,17 @@ def main():
         print(router_proxy_command(config, *sys.argv[2:]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'read-pin':
         print(read_pin(config, sys.argv[2]))
+    elif len(sys.argv) == 4 and sys.argv[1] == 'stage-legacy-key':
+        stage_legacy_key(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == 'private-key':
+        secure_root_path(sys.argv[2], private=True)
+    elif len(sys.argv) == 3 and sys.argv[1] == 'hybrid-required':
+        print(int(hybrid_required(config, sys.argv[2])))
+    elif sys.argv[1:] == ['hybrid-tools']:
+        for name in ('ssh', 'ssh-keygen'):
+            path = secure_root_path(Path(config['hybridBinDirectory']) / name)
+            if not os.access(path, os.X_OK):
+                raise ValueError('hybrid OpenSSH tool is not executable')
     else:
         raise ValueError('unsupported policy operation')
 
@@ -167,6 +235,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, OSError, TypeError, struct.error, subprocess.SubprocessError):
+    except (ValueError, OSError, TypeError, KeyError, struct.error, subprocess.SubprocessError):
         sys.stderr.write('broker policy denied\n')
         raise SystemExit(1)

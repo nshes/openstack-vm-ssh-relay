@@ -90,6 +90,8 @@ To disable, remove the exact managed Include appended to `sshd_config`, validate
 
 Use the source release for the two broker directories, their host installation files and the guest helper. Installing the Python wheel provides the relay library and the OpenStack subprocess adapter. Host installation is an operator action on the selected Linux machine. Existing broker executable names, installed paths and dedicated service accounts are documented in each broker's README.
 
+See [0.2.1 release notes](CHANGELOG.md) and the [native hybrid OpenSSH prerequisites](broker/HYBRID.md). The source package includes relay/broker code; guest policy, authenticated inventory/grants, independently verified pins and native OpenSSH provisioning remain deployment-owned.
+
 For an OpenStack installation, `python3 broker/openstack/stage_install.py` prints the files and permissions to review. Add `--destdir` with a new local directory to stage those files. For an existing standalone Browser SSH installation, use its established broker commands with `VM_SSH_RELAY_ROOT` pointing to this checkout, or place both checkouts side by side. The MCP client connects over HTTPS/WSS and has no checkout dependency on either server repository.
 
 The application embedding the relay supplies the authenticated identity, atomic grant store, authorized inventory, host pins, revocation and optional guest lease endpoint described in the [provider contract](CONTRACT.md).

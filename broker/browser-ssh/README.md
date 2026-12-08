@@ -3,8 +3,7 @@
 This directory owns the Bash server-side broker extracted from Browser SSH,
 its installer, target configuration helper, sshd/service assets and policy
 tests. Browser SSH keeps its Java gateway, reusable terminal core and broker
-client. The files were moved without changes to the broker policy or credential
-handling.
+client. The installed protocol and credential paths are retained.
 
 This broker works with any registered SSH-accessible Linux target; OpenStack
 is optional. Its `v1 <target-id> <mode> <max-bytes> <encoded-path>` forced-command
@@ -41,6 +40,21 @@ TARGET_ID=default TARGET_HOST=192.0.2.10 TARGET_USER=operator \
 Use `deploy/target.conf.example` to review the complete static-key and opt-in
 hybrid-certificate settings. Target files are parsed as data. Host fingerprints
 must be verified independently; the helper rejects trust-on-first-use.
+Hybrid certificates require the separately provisioned
+[native OpenSSH prerequisites](../HYBRID.md). The operator installs the printed
+public CA authorization on the target and verifies its dedicated listener;
+the broker never copies a CA private key to the gateway or guest.
+
+Byte counts use canonical nonnegative decimal integers: `0` or digits without
+leading zeroes, with a 100 MiB upload ceiling and 2 GiB download admission
+ceiling. Upload uses the count as the remote `head` limit. For `inspect`,
+`download-file` and `download-archive`, the v1 count is admission metadata;
+`cat` and ZIP output remain complete streams. The companion Browser SSH
+gateway inspects the source and counts actual file/ZIP bytes before writing
+HTTP output, aborting and closing the process at its 2 GiB ceiling. A different
+consumer must enforce its own actual output quota and close the subprocess
+on overflow. The broker does not truncate ZIP data or report a truncated
+archive as success. Inspection cannot guarantee a later file's size.
 
 The old Browser SSH install/configuration and broker test commands are
 compatibility wrappers. They find this checkout through `VM_SSH_RELAY_ROOT`,

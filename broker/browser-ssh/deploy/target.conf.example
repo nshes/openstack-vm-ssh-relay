@@ -8,7 +8,7 @@ TARGET_REMOTE_HOME=/home/operator
 TARGET_UPLOAD_ROOT=/home/operator/uploads
 TARGET_DOWNLOAD_ROOT=/home/operator
 
-# Opt-in target authentication. See docs/hybrid-certificates.md for a staged rollout.
+# Opt-in target authentication. See broker/browser-ssh/README.md in the source release.
 # TARGET_AUTH_MODE=hybrid-cert
 # TARGET_SSH_BIN=/opt/browser-ssh-openssh/current/bin/ssh
 # TARGET_SSH_KEYGEN_BIN=/opt/browser-ssh-openssh/current/bin/ssh-keygen
