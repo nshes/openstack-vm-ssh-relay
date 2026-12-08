@@ -5,6 +5,8 @@ import sys
 import time
 import uuid
 
+from vm_ssh_relay import Limits
+
 
 class FixtureProvider:
     def __init__(self):
@@ -30,7 +32,7 @@ class FixtureProvider:
             raise ValueError('grant unavailable')
         # Atomic only within one event loop; a real shared provider requires a DB transaction.
         grant[3] = True
-        self.active[grant_id] = time.monotonic() + 3600
+        self.active[grant_id] = time.monotonic() + Limits().lifetime
         return grant_id
 
     async def revalidate(self, target):

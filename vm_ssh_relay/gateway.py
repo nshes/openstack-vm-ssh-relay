@@ -35,8 +35,8 @@ class Limits:
     operation: float = 5
     write: float = 10
     revalidate: float = 5
-    idle: float = 300
-    lifetime: float = 3600
+    idle: float = 15 * 60
+    lifetime: float = 2 * 60 * 60
 
 
 def redemption(message):
@@ -75,19 +75,19 @@ class Gateway:
             return
         self.connections += 1
         try:
-            async with asyncio.timeout(limits.lifetime):
-                async with asyncio.timeout(limits.admission):
-                    identity = await p.authenticate(socket.request)
-                    if not isinstance(identity, str) or not identity or self.identities[identity] >= limits.per_identity:
-                        raise ValueError('identity unavailable')
-                    self.identities[identity] += 1
-                    counted = True
-                    request = redemption(await socket.recv())
-                    target = await p.redeem(identity, request['grantId'], request['grantToken'])
-                    if target is None:
-                        raise ValueError('target required')
-                    await p.revalidate(target)
-                    reader, writer = await p.open(target)
+            async with asyncio.timeout(limits.admission) as deadline:
+                identity = await p.authenticate(socket.request)
+                if not isinstance(identity, str) or not identity or self.identities[identity] >= limits.per_identity:
+                    raise ValueError('identity unavailable')
+                self.identities[identity] += 1
+                counted = True
+                request = redemption(await socket.recv())
+                target = await p.redeem(identity, request['grantId'], request['grantToken'])
+                if target is None:
+                    raise ValueError('target required')
+                await p.revalidate(target)
+                reader, writer = await p.open(target)
+                deadline.reschedule(asyncio.get_running_loop().time() + limits.lifetime)
                 await asyncio.wait_for(socket.send(json.dumps({'type': 'ready', 'grantId': request['grantId']})), limits.write)
                 last_activity = time.monotonic()
 
@@ -101,6 +101,8 @@ class Gateway:
                         count += 1
                         if not isinstance(data, bytes) or len(data) > limits.frame or count > limits.frames_per_second:
                             raise ValueError('invalid stream frame')
+                        if not data:
+                            continue
                         writer.write(data)
                         await asyncio.wait_for(writer.drain(), limits.write)
                         last_activity = time.monotonic()

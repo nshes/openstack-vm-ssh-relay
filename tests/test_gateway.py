@@ -159,6 +159,36 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(socket.recv(), .5)
             self.assertIn(request['grantId'], self.provider.closed)
 
+    async def test_data_keeps_stream_active_but_heartbeats_and_empty_frames_do_not(self):
+        self.assertEqual((Limits().idle, Limits().lifetime), (900, 7200))
+        self.gateway.limits = replace(self.limits, idle=.2)
+        async with self.connect() as socket:
+            request = await self.ready(socket)
+            for _ in range(7):
+                await asyncio.sleep(.04)
+                await socket.send(b'ssh')
+                self.assertEqual(await socket.recv(), b'ssh')
+
+            async def heartbeat_only():
+                while True:
+                    await (await socket.ping())
+                    await socket.send(b'')
+                    await asyncio.sleep(.02)
+
+            with self.assertRaises(ConnectionClosed):
+                await asyncio.wait_for(heartbeat_only(), 1)
+        self.assertIn(request['grantId'], self.provider.closed)
+
+    async def test_established_lifetime_starts_after_admission(self):
+        self.gateway.limits = replace(self.limits, admission=1, lifetime=.1)
+        async with self.connect() as socket:
+            await asyncio.sleep(.15)
+            await self.ready(socket)
+            await socket.send(b'ssh')
+            self.assertEqual(await socket.recv(), b'ssh')
+            with self.assertRaises(ConnectionClosed):
+                await asyncio.wait_for(socket.recv(), .5)
+
     async def test_incoming_frame_rate_bound(self):
         self.gateway.limits = replace(self.limits, frames_per_second=1)
         async with self.connect() as socket:

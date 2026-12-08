@@ -151,7 +151,7 @@ def lookup(base, instance, digest, path=OPENSTACK['lease_path']):
     request = urllib.request.Request(
         base + path.format(instance=urllib.parse.quote(instance, safe=''), digest=digest),
         headers={'Accept': 'application/json',
-                 'User-Agent': 'VM-SSH-Key-Lease/0.1.0'})
+                 'User-Agent': 'VM-SSH-Key-Lease/0.1.1'})
     with opener.open(request, timeout=2) as response:
         if response.status != 200 or response.headers.get_content_type() != 'application/json':
             raise ValueError('lease unavailable')
