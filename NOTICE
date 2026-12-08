@@ -10,5 +10,8 @@ boundaries while replacing portal-specific dependencies with a provider contract
 Changes include configurable instance identity / lease-path adapters, explicit
 origin configuration and independent fixture-backend tests.
 
-The separation between the transport core and provider integrations follows
-the architecture of browser-ssh.
+The standalone fixed-target broker, its deployment scripts, and its policy
+tests originate from the Apache-2.0 browser-ssh repository. The OpenStack
+broker and operator tools originate from the owner's OpenStack portal.
+Their installed command interfaces are retained here for the consuming
+applications. See LICENSE for the Apache License, Version 2.0.

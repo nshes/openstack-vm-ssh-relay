@@ -1,0 +1,525 @@
+#!/bin/bash -p
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+
+MODE="terminal"
+RAW_EXTRA_OPTION="0"
+PROJECT=""
+ROUTER=""
+INSTANCE=""
+TARGET=""
+SSH_USER="ubuntu"
+SSH_KEY=""
+CONNECT_TIMEOUT="20"
+REMOTE_PATH=""
+HOSTNAME_VALUE=""
+MAX_BYTES="104857600"
+KNOWN_HOSTS="/var/lib/openstack-portal/known_hosts"
+CA_ROOT="/etc/openstack-portal/ssh-ca"
+SESSION_ROOT="/run/openstack-portal/ssh-sessions"
+CERTIFICATE_ONLY="0"
+HYBRID_CERTIFICATE="0"
+SSH_BIN=/usr/bin/ssh
+KEYGEN=/usr/bin/ssh-keygen
+SESSION_DIR=""
+SSH_PID=""
+ROUTER_PROXY_COMMAND=""
+POLICY=/usr/local/libexec/openstack-portal-ssh/broker_policy.py
+
+usage() {
+  cat <<EOF
+Open a constrained SSH/file-transfer session to a tenant VM through its Neutron qrouter namespace.
+
+This script is designed to be installed root-owned as:
+  /usr/local/sbin/openstack-portal-ssh-broker
+
+Required:
+  --mode <terminal|upload|download|hostname|probe|raw|host-key>  default: terminal
+  --project <project-name>
+  --router <router-name>
+  --instance <instance-id>
+  --target <private-ipv4>
+
+Optional:
+  --user <ssh-user>             default: ubuntu
+  --key <ssh-private-key>       browser modes only; /home/portal-web/ssh/portal-key-<project>
+  --connect-timeout <seconds>   default: 20
+  --remote-path <path>          required for upload/download, /home/<user>/*
+  --max-bytes <bytes>           default: 104857600
+  --hostname <name>             required for hostname mode
+  --certificate-only            reject the persistent-key fallback
+  --hybrid-certificate-only     probe a VM with a hybrid CA and user certificate
+
+raw/host-key accept only project, router, canonical instance UUID, target and timeout.
+EOF
+}
+
+die() {
+  printf '%s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+[[ "$(id -u)" -eq 0 ]] || die "root broker required" 77
+
+if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "portal-web" && "${SUDO_USER}" != "portal-api" && "${SUDO_USER}" != "portal-relay" ]]; then
+  die "broker sudo caller is not allowed: ${SUDO_USER}" 77
+fi
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --mode)
+      MODE="${2:-}"
+      shift 2
+      ;;
+    --project)
+      PROJECT="${2:-}"
+      shift 2
+      ;;
+    --router)
+      ROUTER="${2:-}"
+      shift 2
+      ;;
+    --instance)
+      INSTANCE="${2:-}"
+      shift 2
+      ;;
+    --target)
+      TARGET="${2:-}"
+      shift 2
+      ;;
+    --user)
+      RAW_EXTRA_OPTION="1"
+      SSH_USER="${2:-}"
+      shift 2
+      ;;
+    --key)
+      RAW_EXTRA_OPTION="1"
+      SSH_KEY="${2:-}"
+      shift 2
+      ;;
+    --connect-timeout)
+      CONNECT_TIMEOUT="${2:-}"
+      shift 2
+      ;;
+    --remote-path)
+      RAW_EXTRA_OPTION="1"
+      REMOTE_PATH="${2:-}"
+      shift 2
+      ;;
+    --max-bytes)
+      RAW_EXTRA_OPTION="1"
+      MAX_BYTES="${2:-}"
+      shift 2
+      ;;
+    --hostname)
+      RAW_EXTRA_OPTION="1"
+      HOSTNAME_VALUE="${2:-}"
+      shift 2
+      ;;
+    --hybrid-certificate-only)
+      RAW_EXTRA_OPTION="1"
+      HYBRID_CERTIFICATE="1"
+      CERTIFICATE_ONLY="1"
+      shift
+      ;;
+    --certificate-only)
+      RAW_EXTRA_OPTION="1"
+      CERTIFICATE_ONLY="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+validate_mode() {
+  case "$MODE" in
+    terminal|upload|download|hostname|probe|raw|host-key)
+      ;;
+    *)
+      die "invalid mode: ${MODE}"
+      ;;
+  esac
+}
+
+validate_name() {
+  local label="$1"
+  local value="$2"
+  if [[ ! "$value" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]{0,119}$ ]]; then
+    die "invalid ${label}: ${value}"
+  fi
+}
+
+validate_ipv4() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    die "python3 is required for IPv4 validation"
+  fi
+  python3 -I - "$TARGET" <<'PY'
+import ipaddress
+import sys
+
+try:
+    address = ipaddress.ip_address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+
+if address.version != 4:
+    sys.exit(1)
+PY
+}
+
+validate_remote_path() {
+  local root="/home/${SSH_USER}"
+  python3 -I - "$REMOTE_PATH" "$root" <<'PY'
+import posixpath
+import sys
+
+raw = sys.argv[1]
+root = sys.argv[2]
+
+if not raw or any(ch in raw for ch in "\x00\r\n"):
+    sys.exit(1)
+if len(raw) > 255:
+    sys.exit(1)
+normalized = posixpath.normpath(raw)
+if normalized == root or not normalized.startswith(root + "/"):
+    sys.exit(1)
+print(normalized)
+PY
+}
+
+shell_quote() {
+  python3 -I - "$1" <<'PY'
+import shlex
+import sys
+
+print(shlex.quote(sys.argv[1]))
+PY
+}
+
+run_remote() {
+  if [[ -n "$ROUTER_PROXY_COMMAND" ]]; then
+    "$SSH_BIN" -F /dev/null -o "ProxyCommand=$ROUTER_PROXY_COMMAND" -T \
+      -o BatchMode=yes \
+      -o IdentitiesOnly=yes \
+      -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile="$KNOWN_HOSTS" \
+      -o ServerAliveInterval=30 \
+      -o ConnectTimeout="$CONNECT_TIMEOUT" \
+      "${SSH_IDENTITIES[@]}" \
+      "${SSH_USER}@${TARGET}" \
+      "$@"
+  else
+    ip netns exec "$qrouter_ns" \
+      "$SSH_BIN" -F /dev/null -T \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=accept-new \
+        -o UserKnownHostsFile="$KNOWN_HOSTS" \
+        -o ServerAliveInterval=30 \
+        -o ConnectTimeout="$CONNECT_TIMEOUT" \
+        "${SSH_IDENTITIES[@]}" \
+        "${SSH_USER}@${TARGET}" \
+        "$@"
+  fi
+}
+
+cleanup_session() {
+  if [[ -n "$SSH_PID" ]]; then
+    kill -TERM "$SSH_PID" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$SESSION_DIR" && -d "$SESSION_DIR" ]]; then
+    rm -rf "$SESSION_DIR"
+  fi
+}
+
+forward_signal() {
+  local signal="$1"
+  if [[ -n "$SSH_PID" ]]; then
+    kill -"$signal" "$SSH_PID" >/dev/null 2>&1 || true
+  fi
+}
+
+prepare_certificate() {
+  local ca_key="${CA_ROOT}/portal-ssh-ca-${PROJECT}" key_type=ed25519 public
+  if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
+    key_type=mldsa44-ed25519
+    ca_key="${CA_ROOT}/${key_type}/portal-ssh-ca-${PROJECT}"
+    public="$("$KEYGEN" -y -P '' -f "$ca_key")" || die "cannot read hybrid project CA"
+    [[ "$public" == "ssh-mldsa44-ed25519 "* ]] || die "incorrect hybrid project CA type"
+  fi
+  [[ -r "$ca_key" ]] || return 1
+
+  install -d -o root -g root -m 0700 "$SESSION_ROOT" || die "cannot prepare SSH session directory"
+  SESSION_DIR="$(mktemp -d "${SESSION_ROOT}/session.XXXXXX")" || die "cannot create SSH session"
+  local session_key="${SESSION_DIR}/identity"
+  local key_id="portal:${PROJECT}:${INSTANCE}:${MODE}:$(basename "$SESSION_DIR")"
+  "$KEYGEN" -q -t "$key_type" -N "" -f "$session_key" || die "cannot generate SSH session key"
+
+  local -a certificate_options=(-O clear)
+  if [[ "$MODE" == "terminal" ]]; then
+    certificate_options+=(-O permit-pty)
+  fi
+  "$KEYGEN" -q -s "$ca_key" -I "$key_id" -n "$SSH_USER" -V "-30s:+120s" \
+    "${certificate_options[@]}" "${session_key}.pub" || die "cannot sign SSH session certificate"
+  SSH_IDENTITIES=(-i "$session_key")
+  if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
+    SSH_IDENTITIES+=(-o "CertificateFile=${session_key}-cert.pub"
+      -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519
+      -o PreferredAuthentications=publickey -o IdentityAgent=none)
+  fi
+  return 0
+}
+
+validate_mode
+if [[ "${SUDO_USER:-}" == "portal-relay" && "$MODE" != raw ]]; then
+  die "portal-relay may only open raw transport" 77
+fi
+if [[ "$HYBRID_CERTIFICATE" == 1 && "$MODE" != probe ]]; then
+  die "--hybrid-certificate-only requires probe mode"
+fi
+if [[ "$(id -u)" -eq 0 && "${SUDO_USER:-}" == "portal-api" && "$MODE" != "host-key" ]]; then
+  die "portal-api may only read a verified host key" 77
+fi
+[[ -n "$PROJECT" ]] || die "missing --project"
+[[ -n "$ROUTER" ]] || die "missing --router"
+[[ -n "$INSTANCE" ]] || die "missing --instance"
+[[ -n "$TARGET" ]] || die "missing --target"
+validate_name "project" "$PROJECT"
+validate_name "router" "$ROUTER"
+validate_name "instance" "$INSTANCE"
+[[ "$ROUTER" == "${PROJECT}-router" ]] || die "router does not match project policy"
+if [[ ! "$SSH_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+  die "invalid ssh user: ${SSH_USER}"
+fi
+[[ "$SSH_USER" == "ubuntu" ]] || die "unsupported ssh user: ${SSH_USER}"
+if [[ ! "$CONNECT_TIMEOUT" =~ ^[0-9]+$ ]]; then
+  die "invalid connect timeout: ${CONNECT_TIMEOUT}"
+fi
+if [[ ! "$MAX_BYTES" =~ ^[0-9]+$ ]]; then
+  die "invalid max bytes: ${MAX_BYTES}"
+fi
+validate_ipv4
+if [[ "$MODE" == "raw" || "$MODE" == "host-key" ]]; then
+  [[ "$RAW_EXTRA_OPTION" == "0" ]] || die "raw transport accepts no user, key, command or transfer options"
+  [[ "$CONNECT_TIMEOUT" -ge 1 && "$CONNECT_TIMEOUT" -le 60 ]] || die "invalid raw connect timeout"
+  python3 -I -c 'import ipaddress,sys,uuid; a=ipaddress.IPv4Address(sys.argv[2]); sys.exit(not (str(uuid.UUID(sys.argv[1])) == sys.argv[1] and a.is_private and not (a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast)))' "$INSTANCE" "$TARGET"     || die "raw transport requires canonical instance UUID and private guest address"
+fi
+if [[ "$MODE" == "upload" || "$MODE" == "download" ]]; then
+  [[ -n "$REMOTE_PATH" ]] || die "missing --remote-path"
+  REMOTE_PATH="$(validate_remote_path)" || die "invalid remote path: ${REMOTE_PATH}"
+fi
+if [[ "$MODE" == "hostname" ]]; then
+  if [[ ! "$HOSTNAME_VALUE" =~ ^[a-z]([a-z0-9-]{1,61}[a-z0-9])$ ]]; then
+    die "invalid hostname: ${HOSTNAME_VALUE}"
+  fi
+fi
+
+# No caller environment or command-line option selects privileged code/configuration.
+config_values="$(python3 -I "$POLICY" shell)" || die "invalid broker configuration"
+eval "$config_values"
+# shellcheck disable=SC1090
+source "$OPENRC"
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+project_id="$("$OPENSTACK_BIN" project show "$PROJECT" -f value -c id | tr -d '\r')"
+[[ -n "$project_id" ]] || die "project not found: ${PROJECT}"
+server_json="$("$OPENSTACK_BIN" server show "$INSTANCE" -f json -c id -c project_id -c addresses)"
+if ! python3 -I - "$project_id" "$TARGET" "$server_json" <<'PY'
+import ipaddress
+import json
+import sys
+
+expected_project, expected_target, raw = sys.argv[1:]
+data = json.loads(raw)
+if not isinstance(data, dict) or data.get("project_id") != expected_project:
+    raise SystemExit(1)
+addresses = data.get("addresses")
+values = []
+if isinstance(addresses, dict):
+    for network, entries in addresses.items():
+        if not isinstance(network, str) or not isinstance(entries, list):
+            raise SystemExit(1)
+        for entry in entries:
+            value = entry.get("addr") if isinstance(entry, dict) else entry
+            if not isinstance(value, str):
+                raise SystemExit(1)
+            values.append(value)
+elif isinstance(addresses, str):
+    # Older OSC emits network=IP[, IP]; network labels never authorize an address.
+    if any(character in addresses for character in "\x00\r\n"):
+        raise SystemExit(1)
+    for entry in addresses.split(";"):
+        if entry.count("=") != 1:
+            raise SystemExit(1)
+        network, raw_values = entry.split("=")
+        if not network.strip() or "," in network:
+            raise SystemExit(1)
+        values.extend(value.strip() for value in raw_values.split(","))
+else:
+    raise SystemExit(1)
+canonical = []
+for value in values:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise SystemExit(1)
+    if str(address) != value:
+        raise SystemExit(1)
+    canonical.append(value)
+if expected_target not in canonical:
+    raise SystemExit(1)
+PY
+then
+  die "instance project or target address does not match OpenStack inventory"
+fi
+
+if [[ "$MODE" == raw || "$MODE" == host-key ]]; then
+  python3 -I -c 'import json,sys; sys.exit(json.loads(sys.argv[1]).get("id") != sys.argv[2])' "$server_json" "$INSTANCE" \
+    || die "instance identity does not match OpenStack inventory"
+fi
+if [[ "$MODE" != raw && "$MODE" != host-key ]]; then
+  # Select the credential policy by the inventory UUID even when Nova resolved an alias.
+  INSTANCE="$(python3 -I -c 'import json,sys,uuid; print(uuid.UUID(json.loads(sys.argv[1])["id"]))' "$server_json")" \
+    || die "invalid instance identity from OpenStack inventory"
+fi
+if [[ "$MODE" != raw && "$MODE" != host-key && -f "$CA_ROOT/mldsa44-ed25519/required/$INSTANCE.enabled" ]]; then
+  HYBRID_CERTIFICATE=1
+  CERTIFICATE_ONLY=1
+fi
+if [[ "$HYBRID_CERTIFICATE" == 1 ]]; then
+  [[ -x "$HYBRID_BIN/ssh" && -x "$HYBRID_BIN/ssh-keygen" ]] || die "hybrid OpenSSH binaries are not installed"
+  SSH_BIN="$HYBRID_BIN/ssh"
+  KEYGEN="$HYBRID_BIN/ssh-keygen"
+fi
+if [[ "$MODE" != "raw" && "$MODE" != "host-key" && "$CERTIFICATE_ONLY" != "1" ]]; then
+  [[ "$SSH_KEY" == "/home/portal-web/ssh/portal-key-${PROJECT}" ]] \
+    || die "SSH key does not match project policy"
+  [[ -r "$SSH_KEY" ]] || die "SSH key is not readable: ${SSH_KEY}"
+fi
+
+# Check router ownership in browser modes too; matching names are insufficient.
+router_json="$("$OPENSTACK_BIN" router show "$ROUTER" -f json -c id -c project_id)"
+router_id="$(python3 -I -c 'import json,sys,uuid; r=json.loads(sys.argv[1]); value=r["id"]; (r.get("project_id")==sys.argv[2] and str(uuid.UUID(value))==value) or sys.exit(1); print(value)' "$router_json" "$project_id")" \
+  || die "router does not belong to project"
+qrouter_ns="qrouter-${router_id}"
+ROUTER_PROXY_COMMAND="$(python3 -I "$POLICY" proxy "$router_id" "$TARGET")" \
+  || die "configured router SSH proxy is invalid"
+if [[ -z "$ROUTER_PROXY_COMMAND" ]]; then
+  if ! ip netns list | awk '{print $1}' | grep -Fxq "$qrouter_ns"; then
+    die "router namespace missing: ${qrouter_ns}"
+  fi
+fi
+
+# Local OpenSSH owns guest authentication and host-key verification; this branch never loads a guest private key.
+if [[ "$MODE" == "host-key" ]]; then
+  exec python3 -I "$POLICY" read-pin "$INSTANCE"
+fi
+if [[ "$MODE" == "raw" ]]; then
+  if [[ -n "$ROUTER_PROXY_COMMAND" ]]; then
+    exec python3 -I -c 'import os,shlex,sys; args=shlex.split(sys.argv[1]); os.execv(args[0],args)' "$ROUTER_PROXY_COMMAND"
+  fi
+  exec ip netns exec "$qrouter_ns" /usr/bin/python3 -I -c '
+import os,socket,sys,threading
+connection=socket.create_connection((sys.argv[1],22),timeout=int(sys.argv[2]))
+# The portal watchdog owns established stream idle and maximum lifetimes.
+connection.settimeout(None)
+def send():
+    try:
+        while True:
+            data=os.read(0,32768)
+            if not data: break
+            connection.sendall(data)
+        connection.shutdown(socket.SHUT_WR)
+    except OSError: connection.close()
+threading.Thread(target=send,daemon=True).start()
+try:
+    while True:
+        data=connection.recv(32768)
+        if not data: break
+        sys.stdout.buffer.write(data);sys.stdout.buffer.flush()
+finally: connection.close()
+' "$TARGET" "$CONNECT_TIMEOUT"
+fi
+
+mkdir -p "$(dirname "$KNOWN_HOSTS")"
+touch "$KNOWN_HOSTS"
+chmod 0600 "$KNOWN_HOSTS"
+
+trap cleanup_session EXIT
+trap 'forward_signal TERM' TERM
+trap 'forward_signal INT' INT
+trap 'forward_signal HUP' HUP
+
+declare -a SSH_IDENTITIES=()
+if ! prepare_certificate; then
+  if [[ "$CERTIFICATE_ONLY" == "1" ]]; then
+    die "project SSH CA is not installed: ${CA_ROOT}/portal-ssh-ca-${PROJECT}"
+  fi
+fi
+if [[ "$CERTIFICATE_ONLY" != "1" ]]; then
+  SSH_IDENTITIES+=(-i "$SSH_KEY")
+fi
+
+if [[ "$MODE" == "upload" ]]; then
+  remote_dir="${REMOTE_PATH%/*}"
+  quoted_dir="$(shell_quote "$remote_dir")"
+  quoted_path="$(shell_quote "$REMOTE_PATH")"
+  run_remote "umask 077; mkdir -p -- ${quoted_dir} && head -c ${MAX_BYTES} > ${quoted_path}"
+  exit $?
+fi
+
+if [[ "$MODE" == "download" ]]; then
+  quoted_path="$(shell_quote "$REMOTE_PATH")"
+  run_remote "test -f ${quoted_path} && test -r ${quoted_path} && cat -- ${quoted_path}"
+  exit $?
+fi
+
+if [[ "$MODE" == "hostname" ]]; then
+  quoted_hostname="$(shell_quote "$HOSTNAME_VALUE")"
+  run_remote "sudo -n hostnamectl set-hostname -- ${quoted_hostname} && hostnamectl --static"
+  exit $?
+fi
+
+if [[ "$MODE" == "probe" ]]; then
+  run_remote "printf portal-ssh-certificate-ok"
+  exit $?
+fi
+
+if [[ -n "$ROUTER_PROXY_COMMAND" ]]; then
+  "$SSH_BIN" -F /dev/null -o "ProxyCommand=$ROUTER_PROXY_COMMAND" -tt \
+    -o BatchMode=yes \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$KNOWN_HOSTS" \
+    -o ServerAliveInterval=30 \
+    -o ConnectTimeout="$CONNECT_TIMEOUT" \
+    "${SSH_IDENTITIES[@]}" \
+    "${SSH_USER}@${TARGET}" <&0 &
+else
+  ip netns exec "$qrouter_ns" \
+    "$SSH_BIN" -F /dev/null -tt \
+      -o BatchMode=yes \
+      -o IdentitiesOnly=yes \
+      -o StrictHostKeyChecking=accept-new \
+      -o UserKnownHostsFile="$KNOWN_HOSTS" \
+      -o ServerAliveInterval=30 \
+      -o ConnectTimeout="$CONNECT_TIMEOUT" \
+      "${SSH_IDENTITIES[@]}" \
+      "${SSH_USER}@${TARGET}" <&0 &
+fi
+SSH_PID="$!"
+set +e
+wait "$SSH_PID"
+status="$?"
+set -e
+SSH_PID=""
+exit "$status"

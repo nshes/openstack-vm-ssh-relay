@@ -1,0 +1,18 @@
+# This file is parsed as data. Shell expansion is not supported.
+TARGET_HOST=192.0.2.10
+TARGET_PORT=22
+TARGET_USER=operator
+TARGET_KEY=/etc/browser-ssh-broker/keys/default
+TARGET_KNOWN_HOSTS=/etc/browser-ssh-broker/known-hosts/default
+TARGET_REMOTE_HOME=/home/operator
+TARGET_UPLOAD_ROOT=/home/operator/uploads
+TARGET_DOWNLOAD_ROOT=/home/operator
+
+# Opt-in target authentication. See docs/hybrid-certificates.md for a staged rollout.
+# TARGET_AUTH_MODE=hybrid-cert
+# TARGET_SSH_BIN=/opt/browser-ssh-openssh/current/bin/ssh
+# TARGET_SSH_KEYGEN_BIN=/opt/browser-ssh-openssh/current/bin/ssh-keygen
+# TARGET_CA_KEY=/etc/browser-ssh-broker/ca/default-hybrid
+# TARGET_CERT_TTL_SECONDS=300
+# Optional: pin a hybrid host key too, using its separately verified fingerprint.
+# TARGET_HOST_KEY_TYPE=mldsa44-ed25519

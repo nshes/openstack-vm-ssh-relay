@@ -1,0 +1,298 @@
+#!/usr/bin/python3
+"""Restricted SSH forced command for tenant-router VM access on a network host.
+
+Install root-owned at /usr/local/sbin/openstack-portal-guest-proxy. It accepts only the
+commands documented in README.md; this is not a general shell or TCP proxy.
+"""
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import selectors
+import socket
+import stat
+import sys
+
+
+CONFIG = Path("/etc/openstack-portal/router-proxy.json")
+MAX_BUFFER = 256 * 1024
+ROUTER_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+PRIVATE_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+class Denied(RuntimeError):
+    pass
+
+
+def require(condition: bool) -> None:
+    if not condition:
+        raise Denied("request_denied")
+
+
+def secure_root_path(path: Path, *, directory: bool = False, private: bool = False) -> Path:
+    path = Path(path)
+    require(path.is_absolute())
+    for part in [*reversed(path.parents), path]:
+        info = part.lstat()
+        require(info.st_uid == 0 and not stat.S_ISLNK(info.st_mode) and not info.st_mode & 0o022)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+    if private:
+        require(not info.st_mode & 0o077)
+    return path
+
+
+def json_without_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
+def load_proxy_config(path: Path = CONFIG) -> dict:
+    secure_root_path(path, private=True)
+    require(path.stat().st_size <= 65536)
+    with path.open("r", encoding="utf-8") as source:
+        data = json.load(source, object_pairs_hook=json_without_duplicate_keys)
+    require(isinstance(data, dict) and set(data) == {"version", "routers", "infrastructureCidrs"} and data["version"] == 1
+            and type(data["version"]) is int and isinstance(data["routers"], dict))
+    excluded = data['infrastructureCidrs']
+    require(isinstance(excluded, list) and 0 < len(excluded) <= 256)
+    infrastructure_networks = []
+    for raw in excluded:
+        require(isinstance(raw, str))
+        network = ipaddress.ip_network(raw, strict=True)
+        require(network.version == 4)
+        infrastructure_networks.append(network)
+    routers = {}
+    require(len(data["routers"]) <= 256)
+    for router, item in data["routers"].items():
+        require(isinstance(router, str) and ROUTER_UUID.fullmatch(router))
+        require(isinstance(item, dict) and set(item) == {"cidrs", "reserved"})
+        cidrs = item["cidrs"]
+        reserved = item["reserved"]
+        require(isinstance(cidrs, list) and 0 < len(cidrs) <= 32 and isinstance(reserved, list) and len(reserved) <= 256)
+        networks = []
+        for raw in cidrs:
+            require(isinstance(raw, str) and len(raw) <= 18)
+            network = ipaddress.ip_network(raw, strict=True)
+            require(network.version == 4 and any(network.subnet_of(private) for private in PRIVATE_NETWORKS)
+                    and not any(network.overlaps(infra) for infra in infrastructure_networks))
+            networks.append(network)
+        reserved_ips = set()
+        for raw in reserved:
+            require(isinstance(raw, str) and len(raw) <= 15)
+            address = ipaddress.IPv4Address(raw)
+            require(str(address) == raw and any(address in network for network in networks))
+            reserved_ips.add(address)
+        routers[router] = {"networks": networks, "reserved": reserved_ips}
+    return routers
+
+
+def parse_command(command: str) -> tuple[str, str | None, ipaddress.IPv4Address | None]:
+    require(isinstance(command, str) and len(command) <= 128 and not any(c in command for c in "\x00\r\n"))
+    match = re.fullmatch(r"guest-proxy ([0-9a-f-]{36}) ((?:[0-9]{1,3}\.){3}[0-9]{1,3})", command)
+    require(match is not None)
+    router = match.group(1)
+    require(ROUTER_UUID.fullmatch(router) is not None)
+    try:
+        target = ipaddress.IPv4Address(match.group(2))
+    except ipaddress.AddressValueError:
+        raise Denied("request_denied") from None
+    require(str(target) == match.group(2))
+    return "guest-proxy", router, target
+
+
+def validate_target(router_config: dict, target: ipaddress.IPv4Address, interfaces: list[dict]) -> None:
+    require(isinstance(target, ipaddress.IPv4Address))
+    require(not (target.is_unspecified or target.is_loopback or target.is_link_local
+                 or target.is_multicast or target.is_reserved or target in router_config["reserved"]))
+    require(any(target in network and target != network.network_address and target != network.broadcast_address
+                for network in router_config["networks"]))
+    direct = False
+    for interface in interfaces:
+        if not isinstance(interface, dict) or not str(interface.get("ifname", "")).startswith("qr-"):
+            continue
+        for item in interface.get("addr_info", []):
+            if not isinstance(item, dict) or item.get("family") != "inet":
+                continue
+            try:
+                local = ipaddress.IPv4Address(item["local"])
+                network = ipaddress.ip_network(f"{local}/{int(item['prefixlen'])}", strict=False)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if target in network and any(target in allowed and network.subnet_of(allowed)
+                                         for allowed in router_config["networks"]):
+                require(target != local)
+                direct = True
+    require(direct)
+
+
+def open_router_namespace(router: str) -> int:
+    require(ROUTER_UUID.fullmatch(router) is not None)
+    path = secure_root_path(Path("/run/netns") / ("qrouter-" + router))
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+        os.close(fd)
+        raise Denied("request_denied")
+    return fd
+
+
+def set_network_namespace(fd: int) -> None:
+    if hasattr(os, "setns"):
+        os.setns(fd, 0x40000000)  # CLONE_NEWNET
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    setns = libc.setns
+    setns.argtypes = (ctypes.c_int, ctypes.c_int)
+    setns.restype = ctypes.c_int
+    if setns(fd, 0x40000000) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def router_interfaces() -> list[dict]:
+    import subprocess
+    result = subprocess.run(["/usr/sbin/ip", "-j", "-4", "addr", "show"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=3,
+                            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C"})
+    require(len(result.stdout) <= 262144)
+    interfaces = json.loads(result.stdout)
+    require(isinstance(interfaces, list))
+    return interfaces
+
+
+def drop_to_nobody() -> None:
+    account = pwd.getpwnam("nobody")
+    os.setgroups([])
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    require(os.geteuid() == account.pw_uid and os.getegid() == account.pw_gid)
+
+
+def relay(sock: socket.socket, stdin_fd: int = 0, stdout_fd: int = 1) -> None:
+    """Relay SSH's stdio to TCP with bounded buffers and half-close support."""
+    sock.setblocking(False)
+    os.set_blocking(stdin_fd, False)
+    os.set_blocking(stdout_fd, False)
+    selector = selectors.DefaultSelector()
+    to_remote = bytearray()
+    to_client = bytearray()
+    client_eof = False
+    client_half_closed = False
+    remote_eof = False
+    selector.register(stdin_fd, selectors.EVENT_READ, "client-read")
+    selector.register(sock, selectors.EVENT_READ, "remote-read")
+
+    def set_events(fileobj, events, label):
+        try:
+            selector.get_key(fileobj)
+        except (KeyError, ValueError):
+            if events:
+                selector.register(fileobj, events, label)
+        else:
+            if events:
+                selector.modify(fileobj, events, label)
+            else:
+                selector.unregister(fileobj)
+
+    try:
+        while True:
+            set_events(stdin_fd, selectors.EVENT_READ if not client_eof and not remote_eof
+                       and len(to_remote) < MAX_BUFFER else 0, "client-read")
+            socket_events = (selectors.EVENT_READ if not remote_eof and len(to_client) < MAX_BUFFER else 0)
+            if to_remote and not remote_eof:
+                socket_events |= selectors.EVENT_WRITE
+            set_events(sock, socket_events, "remote-read")
+            if to_client:
+                set_events(stdout_fd, selectors.EVENT_WRITE, "client-write")
+            else:
+                set_events(stdout_fd, 0, "client-write")
+            if client_eof and not client_half_closed and not to_remote:
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                client_half_closed = True
+            if remote_eof and not to_client:
+                return
+
+            for key, mask in selector.select():
+                if key.data == "client-read" and mask & selectors.EVENT_READ and len(to_remote) < MAX_BUFFER:
+                    data = os.read(stdin_fd, min(65536, MAX_BUFFER - len(to_remote)))
+                    if data:
+                        to_remote.extend(data)
+                    else:
+                        selector.unregister(stdin_fd)
+                        client_eof = True
+                elif key.data == "remote-read" and mask & selectors.EVENT_READ and len(to_client) < MAX_BUFFER:
+                    data = sock.recv(min(65536, MAX_BUFFER - len(to_client)))
+                    if data:
+                        to_client.extend(data)
+                    else:
+                        remote_eof = True
+                        selector.unregister(sock)
+                        sock.close()
+                if key.data == "remote-read" and mask & selectors.EVENT_WRITE and to_remote:
+                    sent = sock.send(to_remote)
+                    del to_remote[:sent]
+                elif key.data == "client-write" and mask & selectors.EVENT_WRITE and to_client:
+                    sent = os.write(stdout_fd, to_client)
+                    del to_client[:sent]
+    finally:
+        selector.close()
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def run_guest_proxy(router: str, target: ipaddress.IPv4Address) -> None:
+    routers = load_proxy_config()
+    require(router in routers)
+    namespace_fd = open_router_namespace(router)
+    try:
+        set_network_namespace(namespace_fd)
+    finally:
+        os.close(namespace_fd)
+    validate_target(routers[router], target, router_interfaces())
+    drop_to_nobody()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(5)
+        sock.connect((str(target), 22))
+        sock.settimeout(None)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        relay(sock)
+    finally:
+        sock.close()
+
+
+def main() -> int:
+    if os.geteuid() != 0 or len(sys.argv) != 1:
+        return 1
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    os.umask(0o077)
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8")
+    try:
+        _, router, target = parse_command(original)
+        run_guest_proxy(router, target)
+        return 0
+    except Exception:
+        try:
+            sys.stderr.write("guest_proxy_denied\n")
+        except Exception:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

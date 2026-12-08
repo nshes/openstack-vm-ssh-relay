@@ -1,0 +1,10 @@
+{
+  "routerSshProxies": {
+    "00000000-0000-4000-8000-000000000001": {
+      "host": "192.0.2.10",
+      "user": "root",
+      "privateKey": "/etc/openstack-portal/router-proxy-key",
+      "knownHosts": "/etc/openstack-portal/router-proxy-known-hosts"
+    }
+  }
+}

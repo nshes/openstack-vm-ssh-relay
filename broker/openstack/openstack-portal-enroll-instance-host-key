@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Operator-only enrollment from Nova's trusted cloud-init console; never TOFU."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+import sys
+
+sys.path.insert(0, "/usr/local/libexec/openstack-portal-ssh")
+from broker_policy import load_config, secure_root_path
+
+PIN_DIR = Path('/etc/openstack-portal/instance-host-keys')
+OPENSTACK_BIN = '/usr/bin/openstack'
+ENROLLMENT_HOSTS = ()
+FIELDS = ('id', 'project_id', 'status', 'addresses', 'OS-EXT-SRV-ATTR:host',
+          'OS-EXT-STS:task_state', 'updated', 'OS-SRV-USG:launched_at')
+
+
+def run(*args):
+    if args[0] == 'openstack':
+        args = (OPENSTACK_BIN, *args[1:])
+    return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL, timeout=30,
+                                   env=os.environ | {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+
+
+def server(instance):
+    args = ['openstack', 'server', 'show', instance, '-f', 'json']
+    for field in FIELDS:
+        args += ['-c', field]
+    return json.loads(run(*args))
+
+
+def console_key(console):
+    # Only cloud-init host-key sections; authorized-user key output is not a host pin.
+    keys = re.findall(r'-----BEGIN SSH HOST KEY KEYS-----(.*?)-----END SSH HOST KEY KEYS-----', console, re.S)
+    fps = re.findall(r'-----BEGIN SSH HOST KEY FINGERPRINTS-----(.*?)-----END SSH HOST KEY FINGERPRINTS-----', console, re.S)
+    if not keys or not fps:
+        raise ValueError('trusted console host-key sections unavailable')
+    for kind, encoded in re.findall(r'(?m)^\s*(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) ([A-Za-z0-9+/=]+)(?:\s|$)', keys[-1]):
+        blob = base64.b64decode(encoded, validate=True)
+        size = int.from_bytes(blob[:4], 'big')
+        if blob[4:4+size] != kind.encode() or len(blob) <= size+4:
+            continue
+        if kind == 'ssh-ed25519' and (len(blob) != 51 or blob[15:19] != b'\x00\x00\x00 '):
+            continue
+        fp = 'SHA256:' + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip('=')
+        if fp in re.findall(r'SHA256:[A-Za-z0-9+/]+', fps[-1]):
+            if kind == 'ssh-ed25519':
+                return kind + ' ' + encoded + '\n', fp
+    raise ValueError('verified ed25519 console host key unavailable')
+
+
+def trusted_directory():
+    secure_root_path(PIN_DIR.parent, directory=True)
+    PIN_DIR.mkdir(mode=0o755, exist_ok=True)
+    secure_root_path(PIN_DIR, directory=True)
+
+
+def enroll(instance, project, apply, before=None):
+    if str(uuid.UUID(instance)) != instance or not re.fullmatch(r'[0-9a-f]{32}', project):
+        raise ValueError('canonical instance UUID and project ID required')
+    if not ENROLLMENT_HOSTS:
+        raise ValueError('configure enrollmentHosts before enrolling keys')
+    before = server(instance) if before is None else before
+    if (before['id'] != instance or before['project_id'] != project or before['status'] != 'ACTIVE'
+            or before.get('OS-EXT-SRV-ATTR:host') not in ENROLLMENT_HOSTS
+            or before['OS-EXT-STS:task_state'] is not None or not before['addresses']):
+        raise ValueError('instance ownership, placement or active state not eligible')
+    key, fingerprint = console_key(run('openstack', 'console', 'log', 'show', instance))
+    if server(instance) != before:
+        raise ValueError('instance changed during verification; retry after lifecycle completes')
+    if apply:
+        trusted_directory()
+        path = PIN_DIR / (instance + '.pub')
+        # Publish a complete pin without replacing any existing name, even on races.
+        fd, temporary = tempfile.mkstemp(prefix='.enroll-', dir=PIN_DIR)
+        try:
+            with os.fdopen(fd, 'w') as out:
+                os.fchmod(out.fileno(), 0o644)
+                out.write(key)
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    raise ValueError('untrusted existing pin')
+                if path.read_text() != key:
+                    raise ValueError('changed pin; explicit reviewed rebuild lineage required')
+            directory = os.open(PIN_DIR, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            os.unlink(temporary)
+    return {'instance': instance, 'source': 'nova-console-host-key-and-sha256', 'applied': apply,
+            'fingerprint': fingerprint}
+
+
+def reconcile():
+    trusted_directory()
+    state_path = PIN_DIR / '.enrollment-state.json'
+    state = {}
+    if state_path.exists():
+        info = state_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError('untrusted enrollment state')
+        state = json.loads(state_path.read_text())
+    rows = json.loads(run('openstack', 'server', 'list', '--all-projects', '--status', 'ACTIVE', '-f', 'json', '-c', 'ID'))
+    counts = dict(enrolled=0, cached=0, unavailable=0, errors=0)
+    # New UUIDs first; unchanged negative evidence is retried hourly.
+    rows.sort(key=lambda row: row['ID'] in state)
+    current = {row['ID']: state[row['ID']] for row in rows if row['ID'] in state}
+    for row in rows[:100]:
+        instance = row['ID']
+        try:
+            snapshot = server(instance)
+            previous = state.get(instance, {})
+            pin = PIN_DIR / (instance + '.pub')
+            same_pin = False
+            if pin.exists():
+                info = pin.lstat()
+                same_pin = (stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+                            and hashlib.sha256(pin.read_bytes()).hexdigest() == previous.get('pin_sha256'))
+            if previous.get('snapshot') == snapshot and (same_pin or (
+                    previous.get('result') == 'unavailable' and time.time() - previous.get('checked', 0) < 3600)):
+                current[instance] = previous
+                counts['cached'] += 1
+                continue
+            record = dict(snapshot=snapshot, checked=time.time())
+            try:
+                enroll(instance, snapshot['project_id'], True, before=snapshot)
+                record.update(result='enrolled', pin_sha256=hashlib.sha256(pin.read_bytes()).hexdigest())
+            except ValueError as error:
+                if str(error) not in ('trusted console host-key sections unavailable',
+                                      'verified ed25519 console host key unavailable',
+                                      'instance ownership, placement or active state not eligible'):
+                    raise
+                record['result'] = 'unavailable'
+            counts[record['result']] += 1
+            current[instance] = record
+        except (ValueError, OSError, subprocess.SubprocessError):
+            counts['errors'] += 1
+    # Cache is private operator evidence, never a source of host-key trust.
+    fd, temporary = tempfile.mkstemp(prefix='.state-', dir=PIN_DIR)
+    try:
+        with os.fdopen(fd, 'w') as out:
+            json.dump(current, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, state_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    print(json.dumps(counts))
+    return bool(counts['errors'])
+
+
+def main():
+    global PIN_DIR, OPENSTACK_BIN, ENROLLMENT_HOSTS
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--instance')
+    parser.add_argument('--project')
+    parser.add_argument('--reconcile', action='store_true', help='operator-only: enroll eligible ACTIVE instances (writes pins/cache)')
+    parser.add_argument('--apply', action='store_true')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('root operator required; do not grant portal accounts sudo access')
+    if args.reconcile and (args.instance or args.project or args.apply):
+        parser.error('--reconcile cannot be combined with instance options')
+    if not args.reconcile and not (args.instance and args.project):
+        parser.error('--instance and --project are required')
+    try:
+        config = load_config()
+        PIN_DIR = Path(config['hostKeyDirectory'])
+        OPENSTACK_BIN = config['openstack']
+        ENROLLMENT_HOSTS = config['enrollmentHosts']
+        if not ENROLLMENT_HOSTS:
+            raise ValueError('configure enrollmentHosts before enrolling keys')
+        if args.reconcile:
+            raise SystemExit(reconcile())
+        print(json.dumps(enroll(args.instance, args.project, args.apply)))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        # subprocess errors can contain guest output or provider details.
+        print(json.dumps({'instance': args.instance, 'applied': False,
+                          'error': str(error) if isinstance(error, ValueError) else type(error).__name__}))
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()

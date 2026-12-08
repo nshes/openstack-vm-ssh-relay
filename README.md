@@ -1,8 +1,20 @@
-# VM SSH relay
+# VM SSH relay and broker
 
-A small provider-neutral WebSocket ↔ authorized SSH byte-stream gateway and Linux guest key-lease helper. Python 3.11+, Apache-2.0. The repository name reflects its OpenStack origin; the gateway imports no cloud SDK or portal application.
+This repository owns the WebSocket SSH relay, the Linux brokers that open authorized connections, and the optional guest key-lease helper. The relay runs as an unprivileged service. The brokers run under separate accounts with the privileges needed for their targets. The Python gateway requires Python 3.11+. The project is licensed under Apache-2.0.
 
-The companion **openstack-portal-mcp** client opens a TLS WebSocket on `/ws/local-ssh`. After the gateway redeems its one-use grant, it carries OpenSSH bytes to the guest. The client verifies the operator-enrolled host-key pin and authenticates directly to the guest. Only the optional key-lease helper runs in the VM.
+| Repository | Responsibility |
+| --- | --- |
+| `browser-ssh` | Browser terminal, file transfer UI, gateway and the client that calls a configured broker. |
+| `openstack-vm-ssh-relay` (this repo) | Relay protocol, broker implementations and guest key leases. |
+| `openstack-portal-mcp` | Desktop MCP tools, SSH agent integration, local approvals and host-pinned OpenSSH client. |
+
+### Choose the broker for the deployment
+
+- **Standalone Browser SSH** uses the registered target IDs in its broker's local configuration. The gateway runs `browser-ssh-broker-client`; the service, forced command, target configuration and broker policy tests live under [broker/browser-ssh](broker/browser-ssh/README.md).
+- **Browser SSH embedded in the OpenStack portal** calls `openstack-portal-ssh-broker` in terminal or file-transfer mode. The broker validates the project and VM against inventory before opening the internal route. See [the OpenStack broker](broker/openstack/README.md).
+- **The desktop MCP** connects to the portal's `/ws/local-ssh` endpoint over TLS. The portal authenticates the request and redeems a single-use grant. The relay calls the same OpenStack broker in `raw` mode, and the desktop OpenSSH client verifies the host pin and authenticates to the guest. Each connection launches its own restricted broker process.
+
+Keep the Internet-facing gateway separate from the broker account and its credentials. The application supplies identity, grants, inventory and the operator-verified host pin. Only the optional [key-lease helper](#opt-in-a-linux-guest) is installed in the VM. The broker needs an existing internal route to the guest's SSH port.
 
 ## Run the independent checks
 
@@ -11,6 +23,8 @@ python3 -m venv .venv
 .venv/bin/pip install -e .
 .venv/bin/python -m unittest discover -s tests -v
 .venv/bin/python -m unittest discover -s guest -v
+.venv/bin/python -m unittest discover -s broker/openstack/tests -v
+for script in broker/browser-ssh/tests/*.sh; do bash "$script"; done
 ```
 
 The gateway tests create real loopback WebSocket connections and exercise two backend adapters: a fixed TCP stream and a fixed subprocess stream. They verify binary roundtrips, identity isolation, atomic single-use redemption, expiration, revocation, blocked revalidation, admission limits, protocol rejection and cleanup. These fixture streams echo bytes; they are not an SSH implementation. Guest tests cover real TLS verification and redirect refusal, bounded lookup, one-connection SQLite binding, malformed keys, expiry and a second non-OpenStack identity/endpoint adapter. To exercise a disposable loopback sshd and the isolated installer rollback fixture, run `sudo env PORTAL_LEASE_SSHD_PROOF=1 python3 -B -m unittest discover -s guest -v` from a regular user account on Linux with OpenSSH server installed.
@@ -72,6 +86,10 @@ Compatibility paths retain the original names: `/etc/portal-ssh-lease.json`, `/e
 
 To disable, remove the exact managed Include appended to `sshd_config`, validate with `sshd -t`, then reload the active SSH service. Keep a working administrator connection during any manual SSH configuration change. No automated uninstall is provided.
 
-## Boundaries
+## Deployment artifacts
 
-This is a reusable transport and guest policy core, not an OpenStack control plane. Your application still owns grant issuance, tenant ownership checks, VM-to-fixed-route mapping, host-key enrollment, credential revocation, guest lease API and UI. [CONTRACT.md](CONTRACT.md) states those obligations. The examples contain no production credentials or destinations. There is no permissive standalone proxy or deploy script.
+Use the source release for the two broker directories, their host installation files and the guest helper. Installing the Python wheel provides the relay library and the OpenStack subprocess adapter. Host installation is an operator action on the selected Linux machine. Existing broker executable names, installed paths and dedicated service accounts are documented in each broker's README.
+
+For an OpenStack installation, `python3 broker/openstack/stage_install.py` prints the files and permissions to review. Add `--destdir` with a new local directory to stage those files. For an existing standalone Browser SSH installation, use its established broker commands with `VM_SSH_RELAY_ROOT` pointing to this checkout, or place both checkouts side by side. The MCP client connects over HTTPS/WSS and has no checkout dependency on either server repository.
+
+The application embedding the relay supplies the authenticated identity, atomic grant store, authorized inventory, host pins, revocation and optional guest lease endpoint described in the [provider contract](CONTRACT.md).

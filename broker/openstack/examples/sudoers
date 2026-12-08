@@ -1,0 +1,8 @@
+# Review account names, ownership and env_keep settings before activation.
+# Exact root-owned commands only; scripts enforce caller/mode/argument policy.
+Defaults:portal-web env_reset
+Defaults:portal-api env_reset
+Defaults:portal-relay env_reset
+portal-web ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/openstack-portal-ssh-broker
+portal-api ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/openstack-portal-ssh-host-key
+portal-relay ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/openstack-portal-ssh-broker

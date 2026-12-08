@@ -1,0 +1,11 @@
+{
+  "openrc": "/etc/openstack-portal/openrc",
+  "openstack": "/usr/bin/openstack",
+  "knownHosts": "/var/lib/openstack-portal/known_hosts",
+  "caRoot": "/etc/openstack-portal/ssh-ca",
+  "sessionRoot": "/run/openstack-portal/ssh-sessions",
+  "hostKeyDirectory": "/etc/openstack-portal/instance-host-keys",
+  "hybridBinDirectory": "/opt/openstack-portal-openssh/bin",
+  "enrollmentHosts": ["compute-a.example.invalid"],
+  "routerSshProxies": {}
+}

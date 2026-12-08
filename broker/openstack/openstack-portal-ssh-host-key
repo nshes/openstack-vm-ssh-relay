@@ -1,0 +1,15 @@
+#!/bin/bash -p
+# Install root-owned as /usr/local/sbin/openstack-portal-ssh-host-key.
+# The API account gets sudo access to this read-only wrapper, never the raw broker.
+set -euo pipefail
+original=("$@")
+while [[ "$#" -gt 0 ]]; do
+  [[ "$#" -ge 2 ]] || { echo 'missing host-key option value' >&2; exit 64; }
+  case "$1" in
+    --project|--router|--instance|--target|--connect-timeout) ;;
+    --mode) [[ "$2" == host-key ]] || { echo 'only host-key mode is permitted' >&2; exit 77; } ;;
+    *) echo 'unsupported host-key option' >&2; exit 64 ;;
+  esac
+  shift 2
+done
+exec /usr/local/sbin/openstack-portal-ssh-broker --mode host-key "${original[@]}"

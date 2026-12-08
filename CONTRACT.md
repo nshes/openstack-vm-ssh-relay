@@ -20,6 +20,21 @@ The gateway's ready message deliberately does not contain a host pin. It cannot 
 
 Every adapter coroutine must cooperate with cancellation. No detached connection creation or unbounded synchronous calls. Enforce shared quotas and durable atomic grant consumption in the provider; in-memory fixture logic is single-loop testing only. Run blocking libraries in a bounded worker facility with their own deadlines and cancellation cleanup. Ensure provider cleanup survives gateway process loss.
 
+### OpenStack broker integration
+
+In a Python provider, obtain the route from the authenticated, redeemed target, then call the packaged adapter from `open(target)`:
+
+```python
+from vm_ssh_relay.openstack_broker import open_raw
+
+async def open(self, target):
+    route = await self.authorized_route(target)  # supplied by the embedding application
+    return await open_raw(project=route.project, router=route.router,
+                          instance=route.instance_id, private_ip=route.private_ip)
+```
+
+The adapter invokes the installed broker with fixed raw mode and port policy. It waits for the first byte from the SSH server before returning the stream. That byte is passed through to the client unchanged. A broker denial or EOF before the greeting fails admission. This adapter expects a server that sends its SSH identification on connection, as OpenSSH does. The broker rechecks inventory and the route at the process boundary. Keep the application's grant checks, host pin verification and revocation checks in place. Browser SSH uses the terminal and file-transfer entry points described in the [OpenStack broker documentation](broker/openstack/README.md).
+
 ## Guest lease endpoint
 
 GET the configured same-origin lease path with `{instance}` and `{digest}` substituted. The digest is lowercase SHA-256 hex over the SSH public-key wire blob. Return only an active lease already authorized by the application and bound to the instance, username, offered key and redeemed relay grant. The API must fail closed when ownership/route/session changes, after close, and after expiry. Return non-200 when no lease is valid; do not issue leases just because a caller knows an ID or digest. Rate-limit enumeration. The response is `application/json`:
