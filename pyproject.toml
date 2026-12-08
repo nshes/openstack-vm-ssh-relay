@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openstack-vm-ssh-relay"
+version = "0.1.0"
+description = "Provider-neutral authorized WebSocket to VM SSH stream gateway and guest key leases"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = ["websockets==15.0.1"]
+
+[tool.setuptools.packages.find]
+include = ["vm_ssh_relay*"]

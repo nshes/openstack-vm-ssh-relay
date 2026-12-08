@@ -1,0 +1,14 @@
+VM SSH relay
+
+Licensed under the Apache License, Version 2.0.
+
+The guest key-lease helper, installer and baseline tests were adapted from the
+owner's OpenStack portal tools/portal-ssh implementation. The gateway behavior
+was reimplemented in Python from the LocalSshWebSocketHandler design, retaining
+its authenticated redemption, bounded binary relay and fail-closed revalidation
+boundaries while replacing portal-specific dependencies with a provider contract.
+Changes include configurable instance identity / lease-path adapters, explicit
+origin configuration and independent fixture-backend tests.
+
+No browser-ssh implementation code is included. browser-ssh may be used as a
+client under its own Apache-2.0 license.
