@@ -2,7 +2,7 @@
 
 A small provider-neutral WebSocket ↔ authorized SSH byte-stream gateway and Linux guest key-lease helper. Python 3.11+, Apache-2.0. The repository name reflects its OpenStack origin; the gateway imports no cloud SDK or portal application.
 
-SSH remains end-to-end between a client (for example browser-ssh) and the guest. The gateway transports bytes; it does not terminate SSH, authenticate the guest user, or verify the SSH handshake itself. The provider issues a host-key pin and the client **must** verify it before user authentication. A ready WebSocket is not proof of a trusted guest.
+The companion **openstack-portal-mcp** client opens a TLS WebSocket on `/ws/local-ssh`. After the gateway redeems its one-use grant, it carries OpenSSH bytes to the guest. The client verifies the operator-enrolled host-key pin and authenticates directly to the guest. Only the optional key-lease helper runs in the VM.
 
 ## Run the independent checks
 
@@ -13,7 +13,7 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s guest -v
 ```
 
-The gateway tests create real loopback WebSocket connections and exercise two backend adapters: a fixed TCP stream and a fixed subprocess stream. They verify binary roundtrips, identity isolation, atomic single-use redemption, expiration, revocation, blocked revalidation, admission limits, protocol rejection and cleanup. These fixture streams echo bytes; they are not an SSH implementation. Guest tests cover real TLS verification and redirect refusal, bounded lookup, one-connection SQLite binding, malformed keys, expiry and a second non-OpenStack identity/endpoint adapter. Root-only sshd and installer proofs are opt-in and skipped by default; no test modifies the host SSH configuration.
+The gateway tests create real loopback WebSocket connections and exercise two backend adapters: a fixed TCP stream and a fixed subprocess stream. They verify binary roundtrips, identity isolation, atomic single-use redemption, expiration, revocation, blocked revalidation, admission limits, protocol rejection and cleanup. These fixture streams echo bytes; they are not an SSH implementation. Guest tests cover real TLS verification and redirect refusal, bounded lookup, one-connection SQLite binding, malformed keys, expiry and a second non-OpenStack identity/endpoint adapter. To exercise a disposable loopback sshd and the isolated installer rollback fixture, run `sudo env PORTAL_LEASE_SSHD_PROOF=1 python3 -B -m unittest discover -s guest -v` from a regular user account on Linux with OpenSSH server installed.
 
 ## Embed the gateway
 

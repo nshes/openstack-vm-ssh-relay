@@ -10,5 +10,5 @@ boundaries while replacing portal-specific dependencies with a provider contract
 Changes include configurable instance identity / lease-path adapters, explicit
 origin configuration and independent fixture-backend tests.
 
-No browser-ssh implementation code is included. browser-ssh may be used as a
-client under its own Apache-2.0 license.
+The separation between the transport core and provider integrations follows
+the architecture of browser-ssh.
