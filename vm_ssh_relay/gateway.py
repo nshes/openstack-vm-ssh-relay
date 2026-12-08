@@ -88,9 +88,11 @@ class Gateway:
                 await p.revalidate(target)
                 reader, writer = await p.open(target)
                 deadline.reschedule(asyncio.get_running_loop().time() + limits.lifetime)
-                await asyncio.wait_for(socket.send(json.dumps({'type': 'ready', 'grantId': request['grantId']})), limits.write)
+                async with asyncio.timeout(limits.write):
+                    await socket.send(json.dumps({'type': 'ready', 'grantId': request['grantId']}))
                 last_activity = time.monotonic()
 
+                # timeout contexts preserve cancellation when I/O completes concurrently on Python 3.11.
                 async def inbound():
                     nonlocal last_activity
                     second, count = 0, 0
@@ -104,13 +106,15 @@ class Gateway:
                         if not data:
                             continue
                         writer.write(data)
-                        await asyncio.wait_for(writer.drain(), limits.write)
+                        async with asyncio.timeout(limits.write):
+                            await writer.drain()
                         last_activity = time.monotonic()
 
                 async def outbound():
                     nonlocal last_activity
                     while data := await reader.read(limits.frame):
-                        await asyncio.wait_for(socket.send(data), limits.write)
+                        async with asyncio.timeout(limits.write):
+                            await socket.send(data)
                         last_activity = time.monotonic()
 
                 async def watchdog():
@@ -118,7 +122,8 @@ class Gateway:
                         await asyncio.sleep(min(limits.revalidate, limits.idle))
                         if time.monotonic() - last_activity >= limits.idle:
                             raise TimeoutError('idle')
-                        await asyncio.wait_for(p.revalidate(target), limits.operation)
+                        async with asyncio.timeout(limits.operation):
+                            await p.revalidate(target)
 
                 tasks = [asyncio.create_task(fn()) for fn in (inbound, outbound, watchdog)]
                 try:
@@ -135,12 +140,14 @@ class Gateway:
             if writer is not None:
                 writer.close()
                 try:
-                    await asyncio.wait_for(writer.wait_closed(), limits.operation)
+                    async with asyncio.timeout(limits.operation):
+                        await writer.wait_closed()
                 except Exception:
                     pass
             if target is not None:
                 try:
-                    await asyncio.wait_for(p.close(target), limits.operation)
+                    async with asyncio.timeout(limits.operation):
+                        await p.close(target)
                 except Exception:
                     pass
             if counted:
