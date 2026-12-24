@@ -5,7 +5,7 @@ import re
 import uuid
 
 
-_COMMAND = ('/usr/bin/sudo', '-n', '/usr/local/sbin/openstack-portal-ssh-broker')
+_COMMAND = ('/usr/bin/sudo', '-n', '/usr/local/sbin/openstack-vm-ssh-broker')
 _OPEN_TIMEOUT = 25
 _STOP_TIMEOUT = .5
 
@@ -59,7 +59,7 @@ async def open_raw(*, project: str, router: str, instance: str,
     """Use only inventory read by the trusted provider after authorization.
 
     This validates argument shapes, not ownership, route policy or host-key pins.
-    The provider must revalidate those and revoke its lease in close(target).
+    The provider must revalidate those and release resources in close(target).
     Wait for peer data before returning; the SSH server must send its identification
     without waiting for the client banner. Gateway admission can expire sooner.
     The returned writer owns the subprocess; Gateway closes it on every exit.

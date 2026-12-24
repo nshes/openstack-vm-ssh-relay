@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-spec = importlib.util.spec_from_loader('enroll', SourceFileLoader('enroll', str(ROOT / 'openstack-portal-enroll-instance-host-key')))
+spec = importlib.util.spec_from_loader('enroll', SourceFileLoader('enroll', str(ROOT / 'openstack-vm-enroll-instance-host-key')))
 enroll = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(enroll)
 

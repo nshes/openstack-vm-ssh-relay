@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openstack-vm-ssh-relay"
-version = "0.2.1"
-description = "Authorized VM SSH relay with standalone Browser SSH and OpenStack brokers"
+version = "0.3.0"
+description = "Authorized WebSocket SSH relay with a native OpenStack inventory broker"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = ["websockets==15.0.1"]

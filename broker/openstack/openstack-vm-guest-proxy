@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Restricted SSH forced command for tenant-router VM access on a network host.
 
-Install root-owned at /usr/local/sbin/openstack-portal-guest-proxy. It accepts only the
+Install root-owned at /usr/local/sbin/openstack-vm-guest-proxy. It accepts only the
 commands documented in README.md; this is not a general shell or TCP proxy.
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ import stat
 import sys
 
 
-CONFIG = Path("/etc/openstack-portal/router-proxy.json")
+CONFIG = Path("/etc/openstack-vm-ssh/router-proxy.json")
 MAX_BUFFER = 256 * 1024
 ROUTER_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 PRIVATE_NETWORKS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))

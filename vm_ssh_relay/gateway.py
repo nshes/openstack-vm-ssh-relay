@@ -22,7 +22,7 @@ class Provider(Protocol):
         """Raise unless identity, ownership, route, host pin and grant remain authorized."""
 
     async def close(self, target):
-        """Idempotently invalidate guest lease. Absolute expiry must survive failures."""
+        """Idempotently release provider resources. Absolute expiry must survive failures."""
 
 
 @dataclass(frozen=True)

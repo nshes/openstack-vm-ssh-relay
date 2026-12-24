@@ -1,14 +1,10 @@
 import base64
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shlex
-import stat
-import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,8 +32,8 @@ class PolicyTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.config = policy.DEFAULTS | {
             'openrc': str(self.root / 'openrc'), 'openstack': str(self.root / 'openstack'),
-            'knownHosts': str(self.root / 'known_hosts'), 'caRoot': str(self.root / 'ca'),
-            'sessionRoot': str(self.root / 'sessions'), 'hostKeyDirectory': str(self.root / 'pins'),
+            'projectRouters': {'a' * 32: ROUTER},
+            'hostKeyDirectory': str(self.root / 'pins'),
             'hybridBinDirectory': str(self.root / 'hybrid'), 'enrollmentHosts': ['compute-a.example.invalid'],
         }
         for name in ('openrc', 'openstack'):
@@ -78,7 +74,7 @@ class PolicyTest(unittest.TestCase):
         self.write_config(self.config | {'openrc': str(linked)})
         with self.assertRaisesRegex(ValueError, 'untrusted administrative path'):
             self.load()
-        self.write_config(self.config | {'caRoot': '/etc/../tmp'})
+        self.write_config(self.config | {'hostKeyDirectory': '/etc/../tmp'})
         with self.assertRaises(ValueError):
             self.load()
 
@@ -90,12 +86,13 @@ class PolicyTest(unittest.TestCase):
                  'knownHosts': str(self.root / 'proxy-known')}
         self.write_config(self.config | {'routerSshProxies': {ROUTER: entry}})
         config = self.load()
-        args = shlex.split(policy.router_proxy_command(config, ROUTER, '10.40.1.20'))
+        args = shlex.split(policy.router_proxy_command(config, 'a' * 32, ROUTER, '10.40.1.20'))
         for value in ('StrictHostKeyChecking=yes', 'GlobalKnownHostsFile=/dev/null', 'IdentityAgent=none',
-                      'HostKeyAlias=openstack-portal-guest-proxy', 'ClearAllForwardings=yes', 'PermitLocalCommand=no'):
+                      'HostKeyAlias=openstack-vm-guest-proxy', 'ClearAllForwardings=yes', 'PermitLocalCommand=no'):
             self.assertIn(value, args)
         self.assertEqual(['root@192.0.2.10', 'guest-proxy', ROUTER, '10.40.1.20'], args[-4:])
-        self.assertEqual('', policy.router_proxy_command(config, INSTANCE, '10.40.1.20'))
+        with self.assertRaisesRegex(ValueError, 'not approved'):
+            policy.router_proxy_command(config, 'a' * 32, INSTANCE, '10.40.1.20')
         for changes in ({'user':'ubuntu'}, {'command':'sh'}, {'host':'127.0.0.1'},
                         {'privateKey':str(self.root / 'proxy%h')}, {'privateKey':str(self.root / 'absent')}):
             self.write_config(self.config | {'routerSshProxies': {ROUTER: entry | changes}})
@@ -144,95 +141,18 @@ class PolicyTest(unittest.TestCase):
                     policy.read_pin(self.config, INSTANCE)
             self.assertEqual(1, verify.call_count)
 
-    def test_hybrid_marker_is_uuid_scoped_and_rejects_symlink_or_writable_policy(self):
-        marker = self.root / 'ca' / 'mldsa44-ed25519' / 'required' / (INSTANCE+'.enabled')
-        marker.parent.mkdir(parents=True)
-        with patch.object(Path, 'lstat', trusted_stat):
-            self.assertFalse(policy.hybrid_required(self.config, INSTANCE))
-            marker.touch()
-            self.assertTrue(policy.hybrid_required(self.config, INSTANCE))
-            marker.unlink()
-            marker.symlink_to(self.root / 'openrc')
-            with self.assertRaises(ValueError):
-                policy.hybrid_required(self.config, INSTANCE)
-        marker.unlink()
-        marker.touch(mode=0o666)
-        marker.chmod(0o666)
-        def writable_leaf(path):
-            info = list(trusted_stat(path))
-            if path == marker:
-                info[0] = LSTAT(path).st_mode
-            return os.stat_result(info)
-        with patch.object(Path, 'lstat', writable_leaf), self.assertRaises(ValueError):
-            policy.hybrid_required(self.config, INSTANCE)
 
-    def test_hybrid_client_and_keygen_must_be_physical_trusted_executables(self):
-        binary = self.root / 'hybrid'
-        binary.mkdir()
-        for name in ('ssh', 'ssh-keygen'):
-            (binary / name).touch(mode=0o700)
-        with patch.object(policy, 'load_config', return_value=self.config), \
-                patch.object(policy.sys, 'argv', ['policy', 'hybrid-tools']), \
-                patch.object(Path, 'lstat', trusted_stat):
-            policy.main()
-            (binary / 'ssh').chmod(0o600)
-            with self.assertRaisesRegex(ValueError, 'not executable'):
-                policy.main()
-            (binary / 'ssh').unlink()
-            (binary / 'ssh').symlink_to(binary / 'ssh-keygen')
-            with self.assertRaisesRegex(ValueError, 'untrusted'):
-                policy.main()
-
-    def test_legacy_key_snapshot_rejects_symlink_special_file_permissions_and_oversize(self):
-        keys = self.root / 'legacy'
-        keys.mkdir(mode=0o700)
-        source = keys / 'portal-key-alice'
-        source.write_bytes(b'fixture-private-key')
-        source.chmod(0o600)
-        destination = self.root / 'session' / 'key'
-        destination.parent.mkdir(mode=0o700)
-        fstat = os.fstat
-        def fixture_stat(fd):
-            values = list(fstat(fd))
-            # Model /tmp as a trusted ancestor; leaf and test directory modes stay real.
-            if values[1] == Path('/tmp').stat().st_ino:
-                values[0] &= ~0o022
-            return os.stat_result(values)
-        with patch.object(policy, 'LEGACY_KEY_DIRECTORY', keys), \
-                patch.object(policy.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=os.geteuid())), \
-                patch.object(policy.os, 'fstat', fixture_stat), patch.object(Path, 'lstat', trusted_stat):
-            policy.stage_legacy_key('alice', destination)
-            self.assertEqual(b'fixture-private-key', destination.read_bytes())
-            self.assertEqual(0o600, destination.stat().st_mode & 0o777)
-            source.write_bytes(b'changed source')
-            self.assertEqual(b'fixture-private-key', destination.read_bytes())
-            with self.assertRaises(FileExistsError):
-                policy.stage_legacy_key('alice', destination)
-            destination.unlink()
-            for mode in (0o644, 0o660):
-                source.chmod(mode)
-                with self.assertRaises(ValueError):
-                    policy.stage_legacy_key('alice', destination)
-                self.assertFalse(destination.exists())
-            source.chmod(0o600)
-            source.write_bytes(bytes(65537))
-            with self.assertRaisesRegex(ValueError, 'too large'):
-                policy.stage_legacy_key('alice', destination)
-            source.unlink()
-            source.symlink_to(self.root / 'openrc')
-            with self.assertRaises(OSError):
-                policy.stage_legacy_key('alice', destination)
-            source.unlink()
-            os.mkfifo(source)
+    def test_only_explicit_project_router_pairs_are_allowed_even_locally(self):
+        route = policy.router_proxy_command
+        self.assertEqual('', route(self.load(), 'a' * 32, ROUTER, '10.40.1.20'))
+        for mapping in ({}, {'b' * 32: ROUTER}, {'a' * 32: INSTANCE}):
+            self.write_config(self.config | {'projectRouters': mapping})
+            with self.assertRaisesRegex(ValueError, 'not approved'):
+                route(self.load(), 'a' * 32, ROUTER, '10.40.1.20')
+        for malformed in ([], {'a' * 32: 'edge-west'}, {'': ROUTER}, {'a' * 32: None}):
+            self.write_config(self.config | {'projectRouters': malformed})
             with self.assertRaises(ValueError):
-                policy.stage_legacy_key('alice', destination)
-            source.unlink()
-            source.touch(mode=0o600)
-            keys.chmod(0o777)
-            with self.assertRaises(ValueError):
-                policy.stage_legacy_key('alice', destination)
-            with self.assertRaises(ValueError):
-                policy.stage_legacy_key('--help', destination)
+                self.load()
 
 
 if __name__ == '__main__':

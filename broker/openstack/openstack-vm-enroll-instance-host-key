@@ -14,10 +14,10 @@ import time
 import uuid
 import sys
 
-sys.path.insert(0, "/usr/local/libexec/openstack-portal-ssh")
+sys.path.insert(0, "/usr/local/libexec/openstack-vm-ssh")
 from broker_policy import decode_public_key, load_config, secure_root_path
 
-PIN_DIR = Path('/etc/openstack-portal/instance-host-keys')
+PIN_DIR = Path('/etc/openstack-vm-ssh/instance-host-keys')
 OPENSTACK_BIN = '/usr/bin/openstack'
 ENROLLMENT_HOSTS = ()
 FIELDS = ('id', 'project_id', 'status', 'addresses', 'OS-EXT-SRV-ATTR:host',
@@ -184,13 +184,13 @@ def main():
     parser.add_argument('--expected-fingerprint', help='SHA256 fingerprint verified independently for the current guest boot; required for hybrid')
     args = parser.parse_args()
     if os.geteuid() != 0:
-        parser.error('root operator required; do not grant portal accounts sudo access')
+        parser.error('root operator required; do not grant service accounts sudo access')
     if args.reconcile and (args.instance or args.project or args.apply
                            or args.host_key_type != 'ed25519' or args.expected_fingerprint):
         parser.error('--reconcile cannot be combined with instance options')
     if not args.reconcile and not (args.instance and args.project):
         parser.error('--instance and --project are required')
-    if args.host_key_type == 'mldsa44-ed25519' and not args.expected_fingerprint:
+    if args.host_key_type != 'ed25519' and not args.expected_fingerprint:
         parser.error('--expected-fingerprint is required for hybrid enrollment')
     try:
         config = load_config()

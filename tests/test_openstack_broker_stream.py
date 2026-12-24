@@ -211,5 +211,5 @@ class BrokerStreamTest(unittest.IsolatedAsyncioTestCase):
 
 class FixedCommandTest(unittest.TestCase):
     def test_production_command_is_fixed(self):
-        self.assertEqual(('/usr/bin/sudo', '-n', '/usr/local/sbin/openstack-portal-ssh-broker'),
+        self.assertEqual(('/usr/bin/sudo', '-n', '/usr/local/sbin/openstack-vm-ssh-broker'),
                          broker._COMMAND)

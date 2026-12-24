@@ -5,7 +5,6 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import pwd
 import re
 import shlex
 import stat
@@ -14,16 +13,13 @@ import subprocess
 import sys
 import uuid
 
-CONFIG = Path('/etc/openstack-portal/broker.json')
-LEGACY_KEY_DIRECTORY = Path('/home/portal-web/ssh')
+CONFIG = Path('/etc/openstack-vm-ssh/broker.json')
 DEFAULTS = {
-    'openrc': '/etc/openstack-portal/openrc',
+    'openrc': '/etc/openstack-vm-ssh/openrc',
     'openstack': '/usr/bin/openstack',
-    'knownHosts': '/var/lib/openstack-portal/known_hosts',
-    'caRoot': '/etc/openstack-portal/ssh-ca',
-    'sessionRoot': '/run/openstack-portal/ssh-sessions',
-    'hostKeyDirectory': '/etc/openstack-portal/instance-host-keys',
-    'hybridBinDirectory': '/opt/openstack-portal-openssh/bin',
+    'projectRouters': {},
+    'hostKeyDirectory': '/etc/openstack-vm-ssh/instance-host-keys',
+    'hybridBinDirectory': '/opt/openstack-vm-openssh/bin',
     'enrollmentHosts': [],
     'routerSshProxies': {},
 }
@@ -74,7 +70,7 @@ def load_config():
         if not isinstance(data, dict) or set(data) - set(DEFAULTS):
             raise ValueError('unsupported broker configuration')
         config.update(data)
-    for name in set(DEFAULTS) - {'enrollmentHosts', 'routerSshProxies'}:
+    for name in set(DEFAULTS) - {'enrollmentHosts', 'routerSshProxies', 'projectRouters'}:
         value = config[name]
         if not isinstance(value, str) or not value:
             raise ValueError('invalid administrative path')
@@ -83,7 +79,14 @@ def load_config():
             if name == 'openstack' and not os.access(value, os.X_OK):
                 raise ValueError('OpenStack CLI is not executable')
         else:
-            secure_root_path(value, directory=name != 'knownHosts', missing=True)
+            secure_root_path(value, directory=True, missing=True)
+    routers = config['projectRouters']
+    if not isinstance(routers, dict) or len(routers) > 1024:
+        raise ValueError('invalid project router map')
+    for project, router in routers.items():
+        if (not re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,119}', project)
+                or not isinstance(router, str) or str(uuid.UUID(router)) != router):
+            raise ValueError('invalid project router')
     hosts = config['enrollmentHosts']
     if (not isinstance(hosts, list) or len(hosts) > 256
             or any(not isinstance(host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,252}', host) for host in hosts)):
@@ -108,7 +111,9 @@ def load_config():
     return config
 
 
-def router_proxy_command(config, router, target):
+def router_proxy_command(config, project, router, target):
+    if config['projectRouters'].get(project) != router:
+        raise ValueError('router not approved for project')
     if str(uuid.UUID(router)) != router or str(ipaddress.IPv4Address(target)) != target:
         raise ValueError('invalid router transport target')
     entry = config['routerSshProxies'].get(router)
@@ -119,7 +124,7 @@ def router_proxy_command(config, router, target):
         '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
         '-o', 'StrictHostKeyChecking=yes', '-o', 'GlobalKnownHostsFile=/dev/null',
         '-o', 'UserKnownHostsFile=' + entry['knownHosts'],
-        '-o', 'HostKeyAlias=openstack-portal-guest-proxy', '-o', 'UpdateHostKeys=no',
+        '-o', 'HostKeyAlias=openstack-vm-guest-proxy', '-o', 'UpdateHostKeys=no',
         '-o', 'VerifyHostKeyDNS=no', '-o', 'ClearAllForwardings=yes',
         '-o', 'PermitLocalCommand=no', '-o', 'RequestTTY=no', '-o', 'ConnectTimeout=5',
         '-o', 'ConnectionAttempts=1', '-o', 'LogLevel=ERROR',
@@ -165,69 +170,16 @@ def decode_public_key(kind, encoded):
     return blob
 
 
-def hybrid_required(config, instance):
-    if str(uuid.UUID(instance)) != instance:
-        raise ValueError('canonical instance UUID required')
-    path = Path(config['caRoot']) / 'mldsa44-ed25519/required' / (instance + '.enabled')
-    secure_root_path(path, missing=True)
-    return path.exists()
-
-
-def stage_legacy_key(project, destination):
-    if not re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,119}', project):
-        raise ValueError('invalid project')
-    path = LEGACY_KEY_DIRECTORY / ('portal-key-' + project)
-    owner = pwd.getpwnam('portal-web').pw_uid
-    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        # Pin each directory FD: account-owned parents cannot race a symlink into root SSH.
-        for index, part in enumerate(path.parts[1:], 1):
-            directory = index < len(path.parts)-1
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0)
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            info = os.fstat(fd)
-            if (info.st_uid not in (0, owner) or info.st_mode & 0o022
-                    or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
-                raise ValueError('untrusted legacy credential path')
-        if info.st_mode & 0o037:
-            raise ValueError('legacy credential must be private')
-        with os.fdopen(os.dup(fd), 'rb') as source:
-            content = source.read(65537)
-        if len(content) > 65536:
-            raise ValueError('legacy credential too large')
-    finally:
-        os.close(fd)
-    destination = Path(destination)
-    secure_root_path(destination.parent, directory=True, private=True)
-    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'wb') as output:
-        output.write(content)
-
-
 def main():
     config = load_config()
     if sys.argv[1:] == ['shell']:
-        names = {'OPENRC': 'openrc', 'OPENSTACK_BIN': 'openstack', 'KNOWN_HOSTS': 'knownHosts',
-                 'CA_ROOT': 'caRoot', 'SESSION_ROOT': 'sessionRoot', 'HYBRID_BIN': 'hybridBinDirectory'}
+        names = {'OPENRC': 'openrc', 'OPENSTACK_BIN': 'openstack'}
         for name, key in names.items():
             print(name + '=' + shlex.quote(config[key]))
-    elif len(sys.argv) == 4 and sys.argv[1] == 'proxy':
+    elif len(sys.argv) == 5 and sys.argv[1] == 'proxy':
         print(router_proxy_command(config, *sys.argv[2:]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'read-pin':
         print(read_pin(config, sys.argv[2]))
-    elif len(sys.argv) == 4 and sys.argv[1] == 'stage-legacy-key':
-        stage_legacy_key(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) == 3 and sys.argv[1] == 'private-key':
-        secure_root_path(sys.argv[2], private=True)
-    elif len(sys.argv) == 3 and sys.argv[1] == 'hybrid-required':
-        print(int(hybrid_required(config, sys.argv[2])))
-    elif sys.argv[1:] == ['hybrid-tools']:
-        for name in ('ssh', 'ssh-keygen'):
-            path = secure_root_path(Path(config['hybridBinDirectory']) / name)
-            if not os.access(path, os.X_OK):
-                raise ValueError('hybrid OpenSSH tool is not executable')
     else:
         raise ValueError('unsupported policy operation')
 

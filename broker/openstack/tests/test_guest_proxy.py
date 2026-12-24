@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_loader('guest_proxy', SourceFileLoader('guest_proxy', str(ROOT / 'openstack-portal-guest-proxy')))
+spec = importlib.util.spec_from_loader('guest_proxy', SourceFileLoader('guest_proxy', str(ROOT / 'openstack-vm-guest-proxy')))
 proxy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proxy)
 ROUTER = '00000000-0000-4000-8000-000000000020'

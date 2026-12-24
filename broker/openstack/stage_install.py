@@ -7,13 +7,14 @@ import shutil
 
 ROOT = Path(__file__).resolve().parent
 FILES = {
-    'openstack-portal-ssh-broker': ('usr/local/sbin/openstack-portal-ssh-broker', 0o755),
-    'openstack-portal-ssh-host-key': ('usr/local/sbin/openstack-portal-ssh-host-key', 0o755),
-    'openstack-portal-enroll-instance-host-key': ('usr/local/sbin/openstack-portal-enroll-instance-host-key', 0o755),
-    'openstack-portal-guest-proxy': ('usr/local/sbin/openstack-portal-guest-proxy', 0o755),
-    'broker_policy.py': ('usr/local/libexec/openstack-portal-ssh/broker_policy.py', 0o644),
-    'examples/broker.json': ('etc/openstack-portal/broker.json.example', 0o600),
-    'examples/router-proxy.json': ('etc/openstack-portal/router-proxy.json.example', 0o600),
+    'openstack-vm-ssh-broker': ('usr/local/sbin/openstack-vm-ssh-broker', 0o755),
+    'openstack-vm-ssh-host-key': ('usr/local/sbin/openstack-vm-ssh-host-key', 0o755),
+    'openstack-vm-enroll-instance-host-key': ('usr/local/sbin/openstack-vm-enroll-instance-host-key', 0o755),
+    'openstack-vm-guest-proxy': ('usr/local/sbin/openstack-vm-guest-proxy', 0o755),
+    'route.py': ('usr/local/libexec/openstack-vm-ssh/route.py', 0o644),
+    'broker_policy.py': ('usr/local/libexec/openstack-vm-ssh/broker_policy.py', 0o644),
+    'examples/broker.json': ('etc/openstack-vm-ssh/broker.json.example', 0o600),
+    'examples/router-proxy.json': ('etc/openstack-vm-ssh/router-proxy.json.example', 0o600),
 }
 
 

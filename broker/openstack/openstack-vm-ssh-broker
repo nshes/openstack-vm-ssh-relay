@@ -1,0 +1,68 @@
+#!/bin/bash -p
+# Privileged transport only. All identity, session and SSH login policy lives with the caller.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+POLICY=/usr/local/libexec/openstack-vm-ssh/broker_policy.py
+ROUTE=/usr/local/libexec/openstack-vm-ssh/route.py
+
+die() { printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+
+[[ "$(id -u)" == 0 ]] || die "root broker required" 77
+MODE=""
+PROJECT=""
+ROUTER=""
+INSTANCE=""
+TARGET=""
+CONNECT_TIMEOUT=20
+while (( $# )); do
+  (( $# >= 2 )) || die "missing option value"
+  case "$1" in
+    --mode) MODE="$2" ;;
+    --project) PROJECT="$2" ;;
+    --router) ROUTER="$2" ;;
+    --instance) INSTANCE="$2" ;;
+    --target) TARGET="$2" ;;
+    --connect-timeout) CONNECT_TIMEOUT="$2" ;;
+    *) die "unsupported broker option" ;;
+  esac
+  shift 2
+done
+
+case "${SUDO_USER:-}:$MODE" in
+  vm-ssh-relay:raw|vm-ssh-pins:host-key|:raw|:host-key) ;;
+  *) die "broker caller or mode denied" 77 ;;
+esac
+for value in "$PROJECT" "$ROUTER" "$INSTANCE"; do
+  [[ "$value" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]{0,119}$ ]] || die "invalid inventory selector"
+done
+[[ "$CONNECT_TIMEOUT" =~ ^([1-9]|[1-5][0-9]|60)$ ]] || die "invalid connect timeout"
+/usr/bin/python3 -I "$ROUTE" check "$INSTANCE" "$TARGET" || die "invalid guest route"
+
+# Only the root-owned helper emits these quoted assignments.
+config_values="$(/usr/bin/python3 -I "$POLICY" shell)" || die "invalid broker configuration"
+eval "$config_values"
+# shellcheck disable=SC1090
+source "$OPENRC"
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+project_id="$("$OPENSTACK_BIN" project show "$PROJECT" -f value -c id | tr -d '\r')"
+server_json="$("$OPENSTACK_BIN" server show "$INSTANCE" -f json -c id -c project_id -c addresses)"
+router_json="$("$OPENSTACK_BIN" router show "$ROUTER" -f json -c id -c project_id)"
+ids="$(/usr/bin/python3 -I "$ROUTE" verify "$project_id" "$TARGET" "$INSTANCE" "$server_json" "$router_json")" \
+  || die "instance project or target address does not match OpenStack inventory"
+read -r instance_id router_id <<< "$ids"
+[[ "$instance_id" == "$INSTANCE" && -n "$router_id" ]] || die "invalid inventory response"
+proxy="$(/usr/bin/python3 -I "$POLICY" proxy "$project_id" "$router_id" "$TARGET")" \
+  || die "router not allowed or configured router SSH proxy is invalid"
+
+if [[ "$MODE" == host-key ]]; then
+  exec /usr/bin/python3 -I "$POLICY" read-pin "$INSTANCE"
+fi
+if [[ -n "$proxy" ]]; then
+  exec /usr/bin/python3 -I -c 'import os,shlex,sys; args=shlex.split(sys.argv[1]); os.execv(args[0],args)' "$proxy"
+fi
+qrouter_ns="qrouter-$router_id"
+ip netns list | awk '{print $1}' | grep -Fx "$qrouter_ns" >/dev/null || die "router namespace missing"
+exec ip netns exec "$qrouter_ns" /usr/bin/python3 -I "$ROUTE" raw "$TARGET" "$CONNECT_TIMEOUT"

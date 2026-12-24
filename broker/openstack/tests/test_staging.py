@@ -24,7 +24,7 @@ class StagingTest(unittest.TestCase):
         self.assertNotIn('*', text)
         self.assertNotIn('/usr/bin/python', text)
         self.assertNotIn('/bin/bash', text)
-        self.assertIn('portal-api ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/openstack-portal-ssh-host-key', text)
+        self.assertIn('vm-ssh-pins ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/openstack-vm-ssh-host-key', text)
 
     def test_default_is_print_only_and_staging_never_overwrites(self):
         result = subprocess.run(['python3', '-B', str(ROOT / 'stage_install.py')], capture_output=True, check=True)
@@ -41,7 +41,7 @@ class StagingTest(unittest.TestCase):
                 self.assertEqual((ROOT / source).read_bytes(), path.read_bytes())
                 self.assertEqual(mode, path.stat().st_mode & 0o777)
             self.assertFalse((target / 'etc/sudoers.d').exists())
-            self.assertFalse((target / 'etc/openstack-portal/broker.json').exists())
+            self.assertFalse((target / 'etc/openstack-vm-ssh/broker.json').exists())
             rejected = subprocess.run(['python3', '-B', str(ROOT / 'stage_install.py'), '--destdir', str(target)], capture_output=True)
             self.assertNotEqual(0, rejected.returncode)
             self.assertIn(b'must not exist', rejected.stderr)
