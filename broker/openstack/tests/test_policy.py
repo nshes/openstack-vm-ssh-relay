@@ -14,6 +14,7 @@ import broker_policy as policy
 
 INSTANCE = '00000000-0000-4000-8000-000000000010'
 ROUTER = '00000000-0000-4000-8000-000000000020'
+ROUTER_INFO = {'id': ROUTER, 'project_id': 'a' * 32}
 LSTAT = Path.lstat
 
 
@@ -86,13 +87,13 @@ class PolicyTest(unittest.TestCase):
                  'knownHosts': str(self.root / 'proxy-known')}
         self.write_config(self.config | {'routerSshProxies': {ROUTER: entry}})
         config = self.load()
-        args = shlex.split(policy.router_proxy_command(config, 'a' * 32, ROUTER, '10.40.1.20'))
+        args = shlex.split(policy.transport_command(config, 'a' * 32, ROUTER_INFO, '10.40.1.20', INSTANCE, '20'))
         for value in ('StrictHostKeyChecking=yes', 'GlobalKnownHostsFile=/dev/null', 'IdentityAgent=none',
                       'HostKeyAlias=openstack-vm-guest-proxy', 'ClearAllForwardings=yes', 'PermitLocalCommand=no'):
             self.assertIn(value, args)
         self.assertEqual(['root@192.0.2.10', 'guest-proxy', ROUTER, '10.40.1.20'], args[-4:])
         with self.assertRaisesRegex(ValueError, 'not approved'):
-            policy.router_proxy_command(config, 'a' * 32, INSTANCE, '10.40.1.20')
+            policy.transport_command(config, 'a' * 32, ROUTER_INFO | {'id': INSTANCE}, '10.40.1.20', INSTANCE, '20')
         for changes in ({'user':'ubuntu'}, {'command':'sh'}, {'host':'127.0.0.1'},
                         {'privateKey':str(self.root / 'proxy%h')}, {'privateKey':str(self.root / 'absent')}):
             self.write_config(self.config | {'routerSshProxies': {ROUTER: entry | changes}})
@@ -143,12 +144,12 @@ class PolicyTest(unittest.TestCase):
 
 
     def test_only_explicit_project_router_pairs_are_allowed_even_locally(self):
-        route = policy.router_proxy_command
-        self.assertEqual('', route(self.load(), 'a' * 32, ROUTER, '10.40.1.20'))
+        route = policy.transport_command
+        self.assertEqual('qrouter', route(self.load(), 'a' * 32, ROUTER_INFO, '10.40.1.20', INSTANCE, '20'))
         for mapping in ({}, {'b' * 32: ROUTER}, {'a' * 32: INSTANCE}):
             self.write_config(self.config | {'projectRouters': mapping})
             with self.assertRaisesRegex(ValueError, 'not approved'):
-                route(self.load(), 'a' * 32, ROUTER, '10.40.1.20')
+                route(self.load(), 'a' * 32, ROUTER_INFO, '10.40.1.20', INSTANCE, '20')
         for malformed in ([], {'a' * 32: 'edge-west'}, {'': ROUTER}, {'a' * 32: None}):
             self.write_config(self.config | {'projectRouters': malformed})
             with self.assertRaises(ValueError):

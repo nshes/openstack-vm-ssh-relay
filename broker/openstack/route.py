@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -58,8 +59,21 @@ def verify(project, target, instance, server, router, *, alias=False):
     return server_id, router_id
 
 
-def relay(target, timeout):
-    connection = socket.create_connection((target, 22), timeout=timeout)
+def relay(target, timeout, *, source=None, device=None):
+    if source is None:
+        connection = socket.create_connection((target, 22), timeout=timeout)
+    else:
+        # Overlapping tenants can have identical IPs. Never retry on a different NIC.
+        connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            connection.settimeout(timeout)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode('ascii') + b'\0')
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_DONTROUTE, 1)
+            connection.bind((source, 0))
+            connection.connect((target, 22))
+        except BaseException:
+            connection.close()
+            raise
     # The gateway controls the lifetime of an established session.
     connection.settimeout(None)
 
@@ -97,12 +111,19 @@ def main(args):
     elif len(args) == 3 and args[0] == 'check':
         canonical_id(args[1])
         private_ipv4(args[2])
-    elif len(args) == 3 and args[0] == 'raw':
+    elif (len(args) == 3 and args[0] == 'raw') or (len(args) == 5 and args[0] == 'ovn'):
         address = private_ipv4(args[1])
         timeout = int(args[2])
         if not 1 <= timeout <= 60:
             raise ValueError
-        relay(address, timeout)
+        if args[0] == 'ovn':
+            source, device = private_ipv4(args[3]), args[4]
+            if (source == address or device == 'lo'
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,14}', device)):
+                raise ValueError
+            relay(address, timeout, source=source, device=device)
+        else:
+            relay(address, timeout)
     else:
         raise ValueError
 

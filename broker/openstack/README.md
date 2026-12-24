@@ -2,9 +2,9 @@
 
 This host component performs read-only OpenStack inventory checks and opens a
 fixed TCP 22 byte stream. Run it on a Linux network host with Neutron L3
-`qrouter-<router-uuid>` namespaces, or use the restricted remote receiver below.
-OVN-only routing is unsupported. Guest SSH access, security groups, route
-authorization and independent host-key verification are operator responsibilities.
+`qrouter-<router-uuid>` namespaces, use the restricted remote receiver, or attach
+a broker VM to an [OVN network](#ovn-networks). Guest SSH access, security
+groups, route authorization and host-key verification are operator responsibilities.
 
 ## Runtime and installation contract
 
@@ -26,7 +26,8 @@ activates files, changes permissions on the host or invokes OpenStack.
    only on their respective hosts.
 2. Provision a trusted OpenRC at `/etc/openstack-vm-ssh/openrc` as root:root
    0600. It runs as root and must be reviewed as code. Grant only the project,
-   server and router show permissions needed for inventory. Use a separate
+   server and router read permissions needed for inventory. OVN also requires
+   read access to Neutron networks and ports. Use a separate
    operator credential for optional enrollment. The default CLI path is
    `/usr/bin/openstack`. For a virtual environment, configure a physical
    root-owned executable path.
@@ -76,9 +77,49 @@ the guest. The client enforces the pin end to end and supplies its own SSH
 credentials. The embedding application enforces idle and lifetime bounds,
 revalidation and revocation as described in the [contract](../../CONTRACT.md).
 
+## OVN networks
+
+Use a trusted broker VM with a dedicated Neutron port on the guest's network.
+Provision that port and its security groups separately. Keep the management
+interface separate and limit guest SSH ingress to the relay source. The broker
+does not configure OVN, change routes, enter metadata namespaces or need
+access to OVN databases.
+
+Add the router UUID and **broker VM port UUID** to the root-owned
+`broker.json`. The following example uses the same router as the pin lookup.
+
+```json
+{
+  "projectRouters": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "00000000-0000-4000-8000-000000000001"
+  },
+  "ovnRelayPorts": {
+    "00000000-0000-4000-8000-000000000001": "00000000-0000-4000-8000-000000000050"
+  }
+}
+```
+
+- Each mapped router supports one directly attached IPv4 subnet. Its relay
+  port must have exactly one fixed IPv4 address. Both ports must be active
+  compute ports in the approved project on distinct VMs. The target IP must
+  be fixed on the requested VM in that same network and subnet.
+- The broker checks the router's `interfaces_info` and the Neutron ports for
+  both pin lookups and raw sessions. The relay MAC and address must match a
+  single active Linux interface with an on-link route to the guest. The
+  socket binds to that interface and source address and disallows gateways.
+- A router cannot use both `ovnRelayPorts` and `routerSshProxies`. An
+  unavailable or ambiguous OVN attachment denies the request. There is no
+  automatic fallback to a namespace or the management interface. Unmapped
+  routers retain the existing qrouter behavior.
+
+Verify the operator-enrolled pin first, then run an authorized SSH session
+with strict host-key checking. In an isolated test network, disconnect the
+relay interface and confirm that both operations fail. Restore the interface
+before repeating the check.
+
 ## Optional remote router host
 
-Merge the root-owned mapping in [examples/remote-router.fragment.json](examples/remote-router.fragment.json) into the broker configuration only after provisioning the receiver. Local routers without a mapping retain their local namespace path. A mapped router always takes its configured remote path: invalid config, missing key/pin, SSH failure or absent receiver never falls back to a local namespace.
+Merge the root-owned mapping in [examples/remote-router.fragment.json](examples/remote-router.fragment.json) into the broker configuration only after provisioning the receiver. A mapped router always takes its configured remote path. Invalid configuration, a missing key or pin, an SSH failure or an absent receiver denies the connection.
 
 The broker constructs the fixed command `guest-proxy <router-uuid> <target-ipv4>` with system `/usr/bin/ssh`, root remote user, fixed TCP 22, no PTY/forwarding/agent/local commands, root-only key files and strict pinned remote host verification. Provision the receiver's independently verified host key in the configured known_hosts file under the generic alias `openstack-vm-guest-proxy`. No SSH config file, arbitrary ProxyCommand, client host key or client jump destination is accepted. The separate guest host pin is still verified by the desktop OpenSSH client, end to end.
 

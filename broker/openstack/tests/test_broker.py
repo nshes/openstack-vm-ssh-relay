@@ -57,7 +57,7 @@ open(os.environ['ARGV_LOG'],'w').write(json.dumps(sys.argv[1:]))
         values = {'OPENRC': str(self.root / 'openrc'), 'OPENSTACK_BIN': str(self.bin / 'openstack')}
         policy.write_text('import os,sys\n' +
                           'if sys.argv[1]=="shell": print(' + repr('\n'.join(k+'='+shlex.quote(v) for k,v in values.items())) + ')\n' +
-                          'elif sys.argv[1]=="proxy":\n if os.environ.get("BAD_PROXY"): sys.exit(1)\n print(os.environ.get("PROXY_COMMAND",""))\n' +
+                          'elif sys.argv[1]=="transport":\n if os.environ.get("BAD_PROXY"): sys.exit(1)\n print(os.environ.get("PROXY_COMMAND","qrouter"))\n' +
                           'elif sys.argv[1]=="read-pin":\n' +
                           ' if not os.environ.get("VERIFIED_PIN"): sys.exit("untrusted host key path")\n' +
                           ' print(os.environ["VERIFIED_PIN"])\n')
@@ -145,7 +145,16 @@ open(os.environ['ARGV_LOG'],'w').write(json.dumps(sys.argv[1:]))
         self.assertNotEqual(0, self.run_broker(MISSING_NS='1').returncode)
         result = self.run_broker(BAD_PROXY='1')
         self.assertNotEqual(0, result.returncode)
-        self.assertIn(b'configured router SSH proxy is invalid', result.stderr)
+        self.assertIn(b'configured SSH transport denied', result.stderr)
+        self.assertFalse((self.root / 'argv').exists())
+
+    def test_transport_denials_cannot_release_pins_or_fall_back_to_a_namespace(self):
+        for env in ({'PROXY_COMMAND': ''}, {'BAD_PROXY': '1'}):
+            self.assertNotEqual(0, self.run_broker(**env).returncode)
+            result = self.run_broker(self.mode('host-key'), SUDO_USER='vm-ssh-pins',
+                                     VERIFIED_PIN='verified', **env)
+            self.assertNotEqual(0, result.returncode)
+            self.assertEqual(b'', result.stdout)
         self.assertFalse((self.root / 'argv').exists())
 
     def test_config_cannot_be_selected_by_caller_environment_or_argument(self):

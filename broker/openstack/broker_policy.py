@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Root-owned configuration and fixed remote-hop policy for the OpenStack broker."""
+"""Root-owned configuration and transport policy for the OpenStack broker."""
 import base64
 import ipaddress
 import json
@@ -22,6 +22,7 @@ DEFAULTS = {
     'hybridBinDirectory': '/opt/openstack-vm-openssh/bin',
     'enrollmentHosts': [],
     'routerSshProxies': {},
+    'ovnRelayPorts': {},
 }
 
 
@@ -56,6 +57,13 @@ def unique_keys(pairs):
     return result
 
 
+def is_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
 def load_config():
     config = dict(DEFAULTS)
     try:
@@ -70,7 +78,7 @@ def load_config():
         if not isinstance(data, dict) or set(data) - set(DEFAULTS):
             raise ValueError('unsupported broker configuration')
         config.update(data)
-    for name in set(DEFAULTS) - {'enrollmentHosts', 'routerSshProxies', 'projectRouters'}:
+    for name in ('openrc', 'openstack', 'hostKeyDirectory', 'hybridBinDirectory'):
         value = config[name]
         if not isinstance(value, str) or not value:
             raise ValueError('invalid administrative path')
@@ -85,7 +93,7 @@ def load_config():
         raise ValueError('invalid project router map')
     for project, router in routers.items():
         if (not re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._-]{0,119}', project)
-                or not isinstance(router, str) or str(uuid.UUID(router)) != router):
+                or not is_uuid(router)):
             raise ValueError('invalid project router')
     hosts = config['enrollmentHosts']
     if (not isinstance(hosts, list) or len(hosts) > 256
@@ -94,8 +102,17 @@ def load_config():
     proxies = config['routerSshProxies']
     if not isinstance(proxies, dict) or len(proxies) > 256:
         raise ValueError('invalid router proxy map')
+    ovn = config['ovnRelayPorts']
+    if not isinstance(ovn, dict) or len(ovn) > 1024:
+        raise ValueError('invalid OVN relay map')
+    for router, port in ovn.items():
+        if (router not in routers.values() or router in proxies
+                or not is_uuid(port)):
+            raise ValueError('invalid or conflicting OVN relay port')
+    if len(set(ovn.values())) != len(ovn):
+        raise ValueError('OVN relay ports must be dedicated')
     for router, entry in proxies.items():
-        if str(uuid.UUID(router)) != router:
+        if not is_uuid(router):
             raise ValueError('invalid router identity')
         if not isinstance(entry, dict) or set(entry) != {'host', 'user', 'privateKey', 'knownHosts'} or entry['user'] != 'root':
             raise ValueError('unsupported router proxy')
@@ -111,14 +128,81 @@ def load_config():
     return config
 
 
-def router_proxy_command(config, project, router, target):
-    if config['projectRouters'].get(project) != router:
+def run_json(*args):
+    result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, check=True, timeout=5)
+    return json.loads(result.stdout, object_pairs_hook=unique_keys)
+
+
+def compute_port(cli, port_id, project):
+    if not is_uuid(port_id):
+        raise ValueError('invalid Neutron port ID')
+    port = run_json(cli, 'port', 'show', port_id, '-f', 'json', '-c', 'id', '-c', 'network_id',
+                    '-c', 'project_id', '-c', 'device_id', '-c', 'device_owner',
+                    '-c', 'mac_address', '-c', 'status', '-c', 'fixed_ips')
+    if (port['id'] != port_id or port['project_id'] != project or port['status'] != 'ACTIVE'
+            or not re.fullmatch(r'compute:[^\s]+', port['device_owner'])
+            or not is_uuid(port['device_id']) or not is_uuid(port['network_id'])
+            or not re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', port['mac_address'])
+            or not isinstance(port['fixed_ips'], list)):
+        raise ValueError('unverified compute port')
+    return port
+
+
+def ovn_interface(source, mac, target):
+    interfaces = run_json('/usr/sbin/ip', '-j', 'address', 'show')
+    matches = [(link['ifname'], addr['prefixlen']) for link in interfaces
+               if link.get('address') == mac and {'UP', 'LOWER_UP'} <= set(link['flags'])
+               and 'LOOPBACK' not in link['flags']
+               for addr in link['addr_info'] if addr['family'] == 'inet' and addr['local'] == source]
+    (device, prefix), = matches
+    network = ipaddress.IPv4Interface(f'{source}/{prefix}').network
+    dest = ipaddress.IPv4Address(target)
+    if (dest not in network or dest in (network.network_address, network.broadcast_address)
+            or any(addr.get('local') == target for link in interfaces for addr in link.get('addr_info', []))):
+        raise ValueError('guest must be a distinct on-link address')
+    path, = run_json('/usr/sbin/ip', '-j', '-4', 'route', 'get', target, 'from', source, 'oif', device)
+    if (path['dev'] != device or path['dst'] != target or path['from'] != source
+            or path.get('type', 'unicast') != 'unicast'
+            or {'gateway', 'via', 'nexthops', 'encap'} & path.keys()):
+        raise ValueError('indirect or ambiguous OVN route')
+    return device
+
+
+def ovn_command(cli, project, router_info, relay_id, instance, target, timeout):
+    relay = compute_port(cli, relay_id, project)
+    fixed, = [addr for addr in relay['fixed_ips'] if ipaddress.ip_address(addr['ip_address']).version == 4]
+    source, subnet = fixed['ip_address'], fixed['subnet_id']
+    network = relay['network_id']
+    if (relay['device_id'] == instance or source == target or not is_uuid(subnet)
+            or not ipaddress.IPv4Address(source).is_private
+            or not any(item['subnet_id'] == subnet for item in router_info['interfaces_info'])):
+        raise ValueError('invalid relay attachment')
+    # A Nova address alone cannot identify the intended logical switch.
+    row, = run_json(cli, 'port', 'list', '--network', network, '--device-id', instance,
+                    '--fixed-ip', 'ip-address=' + target, '-f', 'json', '-c', 'ID')
+    guest = compute_port(cli, row['ID'], project)
+    if (guest['device_id'] != instance or guest['network_id'] != network
+            or not any(addr['subnet_id'] == subnet and addr['ip_address'] == target
+                       for addr in guest['fixed_ips'])):
+        raise ValueError('unverified guest attachment')
+    device = ovn_interface(source, relay['mac_address'], target)
+    return shlex.join(['/usr/bin/python3', '-I', str(Path(__file__).with_name('route.py')),
+                       'ovn', target, timeout, source, device])
+
+
+def transport_command(config, project, router_info, target, instance, timeout):
+    router = router_info['id']
+    if config['projectRouters'].get(project) != router or router_info['project_id'] != project:
         raise ValueError('router not approved for project')
-    if str(uuid.UUID(router)) != router or str(ipaddress.IPv4Address(target)) != target:
+    if not is_uuid(router) or str(ipaddress.IPv4Address(target)) != target:
         raise ValueError('invalid router transport target')
+    if router in config['ovnRelayPorts']:
+        return ovn_command(config['openstack'], project, router_info,
+                           config['ovnRelayPorts'][router], instance, target, timeout)
     entry = config['routerSshProxies'].get(router)
     if entry is None:
-        return ''
+        return 'qrouter'
     return shlex.join([
         '/usr/bin/ssh', '-F', '/dev/null', '-T', '-S', 'none', '-i', entry['privateKey'],
         '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
@@ -133,7 +217,7 @@ def router_proxy_command(config, project, router, target):
 
 
 def read_pin(config, instance):
-    if str(uuid.UUID(instance)) != instance:
+    if not is_uuid(instance):
         raise ValueError('canonical instance UUID required')
     path = secure_root_path(Path(config['hostKeyDirectory']) / (instance + '.pub'))
     if path.stat().st_size > 8192:
@@ -176,8 +260,9 @@ def main():
         names = {'OPENRC': 'openrc', 'OPENSTACK_BIN': 'openstack'}
         for name, key in names.items():
             print(name + '=' + shlex.quote(config[key]))
-    elif len(sys.argv) == 5 and sys.argv[1] == 'proxy':
-        print(router_proxy_command(config, *sys.argv[2:]))
+    elif len(sys.argv) == 7 and sys.argv[1] == 'transport':
+        print(transport_command(config, sys.argv[2], json.loads(sys.argv[3], object_pairs_hook=unique_keys),
+                                *sys.argv[4:]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'read-pin':
         print(read_pin(config, sys.argv[2]))
     else:

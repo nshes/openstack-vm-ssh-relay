@@ -49,19 +49,20 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 project_id="$("$OPENSTACK_BIN" project show "$PROJECT" -f value -c id | tr -d '\r')"
 server_json="$("$OPENSTACK_BIN" server show "$INSTANCE" -f json -c id -c project_id -c addresses)"
-router_json="$("$OPENSTACK_BIN" router show "$ROUTER" -f json -c id -c project_id)"
+router_json="$("$OPENSTACK_BIN" router show "$ROUTER" -f json -c id -c project_id -c interfaces_info)"
 ids="$(/usr/bin/python3 -I "$ROUTE" verify "$project_id" "$TARGET" "$INSTANCE" "$server_json" "$router_json")" \
   || die "instance project or target address does not match OpenStack inventory"
 read -r instance_id router_id <<< "$ids"
 [[ "$instance_id" == "$INSTANCE" && -n "$router_id" ]] || die "invalid inventory response"
-proxy="$(/usr/bin/python3 -I "$POLICY" proxy "$project_id" "$router_id" "$TARGET")" \
-  || die "router not allowed or configured router SSH proxy is invalid"
+transport="$(/usr/bin/python3 -I "$POLICY" transport "$project_id" "$router_json" "$TARGET" "$INSTANCE" "$CONNECT_TIMEOUT")" \
+  || die "router or configured SSH transport denied"
 
+[[ -n "$transport" ]] || die "missing transport decision"
 if [[ "$MODE" == host-key ]]; then
   exec /usr/bin/python3 -I "$POLICY" read-pin "$INSTANCE"
 fi
-if [[ -n "$proxy" ]]; then
-  exec /usr/bin/python3 -I -c 'import os,shlex,sys; args=shlex.split(sys.argv[1]); os.execv(args[0],args)' "$proxy"
+if [[ "$transport" != qrouter ]]; then
+  exec /usr/bin/python3 -I -c 'import os,shlex,sys; args=shlex.split(sys.argv[1]); os.execv(args[0],args)' "$transport"
 fi
 qrouter_ns="qrouter-$router_id"
 ip netns list | awk '{print $1}' | grep -Fx "$qrouter_ns" >/dev/null || die "router namespace missing"

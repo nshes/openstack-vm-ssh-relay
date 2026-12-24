@@ -35,6 +35,11 @@ async def open(self, target):
 
 The adapter invokes the installed broker with fixed raw mode and port policy. It waits for the first byte from the SSH server before returning the stream. That byte is passed through to the client unchanged. A broker denial or EOF before the greeting fails admission. This adapter expects a server that sends its SSH identification on connection, as OpenSSH does. The broker rechecks inventory and the route at the process boundary. Keep the application's grant checks, host pin verification and revocation checks in place.
 
+For [OVN networks](broker/openstack/README.md#ovn-networks), use the same
+adapter and grant format. Only the broker administrator selects the relay
+port. Include the authorized network, subnet and VM port in the provider's
+route revision so a moved or detached interface invalidates the grant.
+
 ## Client
 
 Obtain a single-use grant and pinned guest key through the authenticated

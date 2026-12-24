@@ -3,13 +3,14 @@
 Connect an authorized SSH client to a VM on a private Neutron network. The
 [Linux broker](broker/openstack/README.md) uses the OpenStack CLI to verify
 the Keystone project, Nova instance and address, and Neutron router. It
-opens TCP 22 through a local or remote `qrouter-<uuid>` namespace. The
-client verifies the guest host key and authenticates with the guest directly.
+opens TCP 22 through a local or remote `qrouter-<uuid>` namespace or a
+[dedicated Neutron port on an OVN network](broker/openstack/README.md#ovn-networks).
+The client verifies the guest host key and authenticates with the guest directly.
 
 **No portal API, portal account, guest agent or MCP server is required.**
 The broker is an additional operator-installed component. A Kolla Ansible
-deployment alone does not configure it. OVN-only networks without these
-namespaces need a different transport.
+deployment alone does not configure it. OVN requires a broker VM with a
+dedicated interface on the guest's IPv4 subnet. No floating IP is required.
 
 | Integration | What you provide |
 | --- | --- |
